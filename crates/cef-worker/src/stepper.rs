@@ -624,6 +624,7 @@ impl FrameStepper {
     /// Preserves the verified periodic retry cadence (80ms initial, then every 150ms):
     ///   - `Seeking { .. }` -> `CommitBeginFrame`
     ///   - `AwaitingPaint { .. }` -> `FallbackInvalidate`
+    ///
     /// And emits per-state `FRAME_TIMEOUT` messages (`waiting_for_buffer`, `seeking`, `awaiting_paint`).
     pub fn tick(&mut self) -> StepperAction {
         self.drain_preview_completions();
