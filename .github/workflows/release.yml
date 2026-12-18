@@ -67,13 +67,7 @@ jobs:
           CEF_PATH: ${{ github.workspace }}/.cef/linux64
         run: |
           ./target/release/cef-rs-renderer doctor --cef-dir "$CEF_PATH" --json
-          ./target/release/cef-rs-renderer render \
-            --cef-dir "$CEF_PATH" \
-            --allow-file-root "${{ github.workspace }}/js-bridge" \
-            --url "file://${{ github.workspace }}/js-bridge/test-scene.html" \
-            --width 640 --height 360 --fps 30 --total-frames 30 --workers 2 \
-            --output /tmp/release-smoke.mp4 \
-            --overwrite --json
+          ./scripts/ci-smoke.sh ./target/release/cef-rs-renderer "$CEF_PATH" "$PWD/js-bridge"
 
       - name: Package MIT-clean Linux x86_64 release archive
         run: |

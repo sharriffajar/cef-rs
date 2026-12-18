@@ -22,7 +22,10 @@ pub struct SecurityPolicy {
 impl SecurityPolicy {
     pub fn validate_url(&self, raw_url: &str) -> RenderResult<()> {
         let parsed = Url::parse(raw_url).map_err(|err| {
-            invalid_arg(format!("Invalid URL '{raw_url}': {err}"), "Provide a valid http://, https://, or file:// URL.")
+            invalid_arg(
+                format!("Invalid URL '{raw_url}': {err}"),
+                "Provide a valid http://, https://, or file:// URL.",
+            )
         })?;
 
         match parsed.scheme() {
@@ -38,7 +41,10 @@ impl SecurityPolicy {
 
     fn validate_http_url(&self, url: &Url) -> RenderResult<()> {
         let host = url.host_str().ok_or_else(|| {
-            invalid_arg(format!("URL '{url}' is missing a host."), "Provide a complete URL such as http://127.0.0.1:3000.")
+            invalid_arg(
+                format!("URL '{url}' is missing a host."),
+                "Provide a complete URL such as http://127.0.0.1:3000.",
+            )
         })?;
 
         if is_blocked_metadata_host(host) {
@@ -46,9 +52,6 @@ impl SecurityPolicy {
                 format!("Blocked SSRF access to cloud metadata/link-local host '{host}'."),
                 "Cloud metadata and link-local hosts are unconditionally denied.",
             ));
-        }
-        if is_default_loopback_host(host) {
-            return Ok(());
         }
 
         let origin = normalize_origin(url);
@@ -61,9 +64,16 @@ impl SecurityPolicy {
             return Ok(());
         }
 
+        if is_default_loopback_host(host) {
+            return Err(denied(
+                format!("Loopback origin '{origin}' is denied unless explicitly allowed."),
+                format!("Pass --allow-origin {origin} to explicitly allow this loopback origin."),
+            ));
+        }
+
         Err(denied(
             format!("Origin '{origin}' is denied by default SSRF security policy."),
-            "Pass --allow-origin <origin> (or allow_origins) to explicitly allow this remote origin.",
+            "Pass --allow-origin <origin> (or allow_origins) to explicitly allow this origin.",
         ))
     }
 
@@ -76,17 +86,27 @@ impl SecurityPolicy {
         })?;
         let canonical_root = canonicalize_existing(root, "allow_file_root")?;
         let target_path = url.to_file_path().map_err(|_| {
-            invalid_arg(format!("Invalid file:// URL path '{url}'."), "Provide an absolute file:///path/to/scene.html URL.")
+            invalid_arg(
+                format!("Invalid file:// URL path '{url}'."),
+                "Provide an absolute file:///path/to/scene.html URL.",
+            )
         })?;
         let canonical_target = std::fs::canonicalize(&target_path).map_err(|err| {
             denied(
-                format!("file:// target '{}' cannot be resolved: {err}", target_path.display()),
+                format!(
+                    "file:// target '{}' cannot be resolved: {err}",
+                    target_path.display()
+                ),
                 "Ensure the target file exists inside --allow-file-root.",
             )
         })?;
         if !canonical_target.starts_with(&canonical_root) {
             return Err(denied(
-                format!("file:// target '{}' escapes --allow-file-root '{}'.", canonical_target.display(), canonical_root.display()),
+                format!(
+                    "file:// target '{}' escapes --allow-file-root '{}'.",
+                    canonical_target.display(),
+                    canonical_root.display()
+                ),
                 "Serve the scene from inside --allow-file-root or adjust --allow-file-root.",
             ));
         }
@@ -96,7 +116,10 @@ impl SecurityPolicy {
     pub fn validate_output_path(&self, output_path: &Path) -> RenderResult<PathBuf> {
         if has_parent_dir_traversal(output_path) {
             return Err(denied(
-                format!("Output path '{}' contains forbidden '..' traversal segments.", output_path.display()),
+                format!(
+                    "Output path '{}' contains forbidden '..' traversal segments.",
+                    output_path.display()
+                ),
                 "Provide a clean relative or absolute output path without '..' components.",
             ));
         }
@@ -105,11 +128,20 @@ impl SecurityPolicy {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let file_name = output_path.file_name().ok_or_else(|| {
-            invalid_arg(format!("Output path '{}' must include a file name.", output_path.display()), "Provide a valid output file path.")
+            invalid_arg(
+                format!(
+                    "Output path '{}' must include a file name.",
+                    output_path.display()
+                ),
+                "Provide a valid output file path.",
+            )
         })?;
         let canonical_parent = std::fs::canonicalize(parent).map_err(|err| {
             invalid_arg(
-                format!("Output parent directory '{}' does not exist or is inaccessible: {err}", parent.display()),
+                format!(
+                    "Output parent directory '{}' does not exist or is inaccessible: {err}",
+                    parent.display()
+                ),
                 "Create the output directory before rendering.",
             )
         })?;
@@ -118,7 +150,11 @@ impl SecurityPolicy {
             let canonical_allowed = canonicalize_existing(allowed, "allowed_dir")?;
             if !resolved.starts_with(&canonical_allowed) {
                 return Err(denied(
-                    format!("Output path '{}' escapes --allowed-dir '{}'.", resolved.display(), canonical_allowed.display()),
+                    format!(
+                        "Output path '{}' escapes --allowed-dir '{}'.",
+                        resolved.display(),
+                        canonical_allowed.display()
+                    ),
                     "Choose an output path inside --allowed-dir.",
                 ));
             }
@@ -129,7 +165,10 @@ impl SecurityPolicy {
     pub fn validate_existing_input_path(&self, input_path: &Path) -> RenderResult<PathBuf> {
         let canonical = std::fs::canonicalize(input_path).map_err(|err| {
             invalid_arg(
-                format!("Input file '{}' does not exist or cannot be read: {err}", input_path.display()),
+                format!(
+                    "Input file '{}' does not exist or cannot be read: {err}",
+                    input_path.display()
+                ),
                 "Verify the input file path exists and is readable.",
             )
         })?;
@@ -137,7 +176,11 @@ impl SecurityPolicy {
             let canonical_allowed = canonicalize_existing(allowed, "allowed_dir")?;
             if !canonical.starts_with(&canonical_allowed) {
                 return Err(denied(
-                    format!("Input path '{}' escapes --allowed-dir '{}'.", canonical.display(), canonical_allowed.display()),
+                    format!(
+                        "Input path '{}' escapes --allowed-dir '{}'.",
+                        canonical.display(),
+                        canonical_allowed.display()
+                    ),
                     "Place input assets inside --allowed-dir.",
                 ));
             }
@@ -149,8 +192,15 @@ impl SecurityPolicy {
 fn canonicalize_existing(path: &Path, label: &str) -> RenderResult<PathBuf> {
     std::fs::canonicalize(path).map_err(|err| {
         denied(
-            format!("Configured --{} '{}' cannot be resolved: {err}", label.replace('_', "-"), path.display()),
-            format!("Verify that --{} points to an existing directory.", label.replace('_', "-")),
+            format!(
+                "Configured --{} '{}' cannot be resolved: {err}",
+                label.replace('_', "-"),
+                path.display()
+            ),
+            format!(
+                "Verify that --{} points to an existing directory.",
+                label.replace('_', "-")
+            ),
         )
     })
 }
@@ -161,7 +211,11 @@ fn has_parent_dir_traversal(path: &Path) -> bool {
 
 fn normalize_origin(url: &Url) -> String {
     let scheme = url.scheme().to_ascii_lowercase();
-    let host = url.host_str().unwrap_or_default().trim_end_matches('.').to_ascii_lowercase();
+    let host = url
+        .host_str()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     match url.port() {
         Some(port) => format!("{scheme}://{host}:{port}"),
         None => format!("{scheme}://{host}"),
@@ -169,7 +223,9 @@ fn normalize_origin(url: &Url) -> String {
 }
 
 fn is_default_loopback_host(host: &str) -> bool {
-    let stripped = host.trim_matches(|c| c == '[' || c == ']').trim_end_matches('.');
+    let stripped = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.');
     if stripped.eq_ignore_ascii_case("localhost") {
         return true;
     }

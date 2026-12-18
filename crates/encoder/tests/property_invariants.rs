@@ -26,7 +26,10 @@ fn prop_ffmpeg_pipe_temp_path_and_timing_validation() {
     assert_eq!(tmp.file_name().unwrap(), ".final_cut.mp4.tmp.mp4");
 
     let bare = Path::new("movie.mp4");
-    assert_eq!(temp_output_path_for(bare), PathBuf::from(".movie.mp4.tmp.mp4"));
+    assert_eq!(
+        temp_output_path_for(bare),
+        PathBuf::from(".movie.mp4.tmp.mp4")
+    );
 
     let dir = tempdir().unwrap();
     let enc = EncodingConfig::default();
@@ -67,7 +70,9 @@ fn prop_png_sink_bgra_to_rgba_roundtrip_and_abort_cleanup() {
     let mut rng = Rng(0x7777_8888_9999_AAAA);
 
     let dims = [(2u32, 2u32), (4, 6), (16, 8), (10, 12)];
-    let paths: Vec<PathBuf> = (0..dims.len()).map(|i| dir.path().join(format!("p_{i}.png"))).collect();
+    let paths: Vec<PathBuf> = (0..dims.len())
+        .map(|i| dir.path().join(format!("p_{i}.png")))
+        .collect();
     let mut expected_rgba_frames = Vec::new();
 
     {
@@ -78,7 +83,12 @@ fn prop_png_sink_bgra_to_rgba_roundtrip_and_abort_cleanup() {
                 *b = (rng.next_u64() & 0xff) as u8;
             }
             let mut expected_rgba = vec![0u8; bgra.len()];
-            for (src, dst) in bgra.chunks_exact(4).zip(expected_rgba.chunks_exact_mut(4)) {
+            for (src, dst) in bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(expected_rgba.as_chunks_mut::<4>().0.iter_mut())
+            {
                 dst[0] = src[2];
                 dst[1] = src[1];
                 dst[2] = src[0];

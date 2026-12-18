@@ -90,6 +90,13 @@ cargo test --release -p cef-rs-worker
 
 Exposed MCP tools: `doctor`, `render_frame`, `start_render_job`, `get_render_status`, `cancel_render_job`, `list_render_jobs`.
 
+## Security & Deployment Notes
+
+- **Origin allowlist:** HTTP(S) origins are denied by default, including loopback (`127.0.0.1`, `localhost`, `::1`). Pass `--allow-origin <origin>` for each scene origin, for example `--allow-origin http://127.0.0.1:3000`. Cloud metadata and link-local hosts are always denied even if listed. `file://` scenes require `--allow-file-root <directory>`. URL checks run before navigation and on resource requests, but DNS answers are not pinned; render untrusted scenes only in a network-isolated container.
+- **MCP output confinement:** always pass `--allowed-dir <directory>` when launching `cef-rs-renderer mcp`. Without it, output and audio paths anywhere writable by the server user are accepted.
+- **CEF sandbox:** `cef-rs-worker` runs Chromium with `no_sandbox = 1` because headless OSR containers typically lack the required sandbox namespaces. Treat scenes as trusted content and run the renderer as a dedicated unprivileged user/container when processing untrusted input.
+- **E2E verification:** `scripts/ci-smoke.sh <renderer-bin> <cef-dir> <scene-dir>` checks repeated preview hashes, decodes two multi-worker MP4 renders, asserts the decoded frame count, and verifies non-blank pixels. CI runs it for every push.
+
 ## Deterministic Exit Codes
 
 | Exit Code | Meaning | Mapped `ErrorCode` Variants |

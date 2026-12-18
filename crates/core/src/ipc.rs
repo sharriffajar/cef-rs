@@ -2,6 +2,10 @@ use crate::error::StructuredError;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Version of the parent/worker NDJSON IPC protocol. Bumped on breaking wire changes so
+/// mismatched binaries fail fast instead of hanging until a frame timeout.
+pub const WORKER_PROTOCOL_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JobState {
@@ -41,12 +45,31 @@ pub struct ProgressEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkerMessage {
-    WorkerReady { tabs: usize },
-    TabReady { tab_id: usize },
-    FrameReady { tab_id: usize, frame: u32, slot_id: usize },
-    PreviewWritten { tab_id: usize, frame: u32, path: PathBuf },
-    TabError { tab_id: usize, error: StructuredError },
-    Completed { total_frames: u32, elapsed_ms: u64 },
+    WorkerReady {
+        tabs: usize,
+        protocol_version: u32,
+    },
+    TabReady {
+        tab_id: usize,
+    },
+    FrameReady {
+        tab_id: usize,
+        frame: u32,
+        slot_id: usize,
+    },
+    PreviewWritten {
+        tab_id: usize,
+        frame: u32,
+        path: PathBuf,
+    },
+    TabError {
+        tab_id: usize,
+        error: StructuredError,
+    },
+    Completed {
+        total_frames: u32,
+        elapsed_ms: u64,
+    },
     Error(StructuredError),
 }
 
@@ -54,7 +77,11 @@ pub enum WorkerMessage {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkerCommand {
-    AssignFrame { tab_id: usize, frame: u32, slot_id: usize },
+    AssignFrame {
+        tab_id: usize,
+        frame: u32,
+        slot_id: usize,
+    },
     Shutdown,
 }
 
@@ -78,24 +105,48 @@ mod tests {
 
     #[test]
     fn worker_message_and_command_serialize_with_snake_case_tags() {
-        let msg = WorkerMessage::FrameReady { tab_id: 2, frame: 42, slot_id: 5 };
+        let msg = WorkerMessage::FrameReady {
+            tab_id: 2,
+            frame: 42,
+            slot_id: 5,
+        };
         let json = serde_json::to_string(&msg).unwrap();
-        assert_eq!(json, r#"{"type":"frame_ready","tab_id":2,"frame":42,"slot_id":5}"#);
+        assert_eq!(
+            json,
+            r#"{"type":"frame_ready","tab_id":2,"frame":42,"slot_id":5}"#
+        );
         let parsed: WorkerMessage = serde_json::from_str(&json).unwrap();
         match parsed {
-            WorkerMessage::FrameReady { tab_id, frame, slot_id } => {
+            WorkerMessage::FrameReady {
+                tab_id,
+                frame,
+                slot_id,
+            } => {
                 assert_eq!((tab_id, frame, slot_id), (2, 42, 5));
             }
             other => panic!("unexpected variant: {other:?}"),
         }
 
-        let cmd = WorkerCommand::AssignFrame { tab_id: 1, frame: 7, slot_id: 3 };
+        let cmd = WorkerCommand::AssignFrame {
+            tab_id: 1,
+            frame: 7,
+            slot_id: 3,
+        };
         let cmd_json = serde_json::to_string(&cmd).unwrap();
-        assert_eq!(cmd_json, r#"{"type":"assign_frame","tab_id":1,"frame":7,"slot_id":3}"#);
-        assert_eq!(serde_json::from_str::<WorkerCommand>(&cmd_json).unwrap(), cmd);
+        assert_eq!(
+            cmd_json,
+            r#"{"type":"assign_frame","tab_id":1,"frame":7,"slot_id":3}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<WorkerCommand>(&cmd_json).unwrap(),
+            cmd
+        );
 
         let shutdown_json = serde_json::to_string(&WorkerCommand::Shutdown).unwrap();
         assert_eq!(shutdown_json, r#"{"type":"shutdown"}"#);
-        assert_eq!(serde_json::from_str::<WorkerCommand>(&shutdown_json).unwrap(), WorkerCommand::Shutdown);
+        assert_eq!(
+            serde_json::from_str::<WorkerCommand>(&shutdown_json).unwrap(),
+            WorkerCommand::Shutdown
+        );
     }
 }

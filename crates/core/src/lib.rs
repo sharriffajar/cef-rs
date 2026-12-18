@@ -15,6 +15,7 @@ pub use config::{
 pub use error::{ErrorCode, JsConsoleBuffer, RenderResult, StructuredError};
 pub use ipc::{
     JobState, JobStatus, ProgressEvent, ProgressEventKind, WorkerCommand, WorkerMessage,
+    WORKER_PROTOCOL_VERSION,
 };
 pub use security::SecurityPolicy;
 pub use sink::FrameSink;

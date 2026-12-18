@@ -4,7 +4,11 @@ use std::ffi::CString;
 use std::sync::Arc;
 
 /// Computes `(slot_bytes, total_bytes)` with overflow checks and `off_t` bounds validation.
-pub fn checked_pool_layout(slot_count: usize, width: u32, height: u32) -> RenderResult<(usize, usize)> {
+pub fn checked_pool_layout(
+    slot_count: usize,
+    width: u32,
+    height: u32,
+) -> RenderResult<(usize, usize)> {
     if slot_count == 0 || width == 0 || height == 0 {
         return Err(StructuredError::new(
             ErrorCode::InvalidArguments,
@@ -27,7 +31,9 @@ pub fn checked_pool_layout(slot_count: usize, width: u32, height: u32) -> Render
     let total_bytes = slot_count.checked_mul(slot_bytes).ok_or_else(|| {
         StructuredError::new(
             ErrorCode::InvalidArguments,
-            format!("Shared memory pool size overflow for {slot_count} slots of {slot_bytes} bytes."),
+            format!(
+                "Shared memory pool size overflow for {slot_count} slots of {slot_bytes} bytes."
+            ),
             "Reduce --workers or output resolution.",
             false,
         )
@@ -80,15 +86,27 @@ impl ShmRegion {
     /// Returns a read-only byte slice covering `slot_id`.
     /// Panics if `slot_id >= self.slot_count`.
     pub fn slot_slice(&self, slot_id: usize) -> &[u8] {
-        assert!(slot_id < self.slot_count, "slot_id {slot_id} out of bounds ({})", self.slot_count);
+        assert!(
+            slot_id < self.slot_count,
+            "slot_id {slot_id} out of bounds ({})",
+            self.slot_count
+        );
         let offset = slot_id * self.slot_bytes;
         unsafe { std::slice::from_raw_parts(self.ptr.add(offset), self.slot_bytes) }
     }
 
     /// Writes `data` into `slot_id` (used in tests and single-owner helpers).
     pub fn write_slot(&self, slot_id: usize, data: &[u8]) {
-        assert!(slot_id < self.slot_count, "slot_id {slot_id} out of bounds ({})", self.slot_count);
-        assert_eq!(data.len(), self.slot_bytes, "data length mismatch for slot {slot_id}");
+        assert!(
+            slot_id < self.slot_count,
+            "slot_id {slot_id} out of bounds ({})",
+            self.slot_count
+        );
+        assert_eq!(
+            data.len(),
+            self.slot_bytes,
+            "data length mismatch for slot {slot_id}"
+        );
         let offset = slot_id * self.slot_bytes;
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(offset), self.slot_bytes);
@@ -123,7 +141,11 @@ impl ShmPool {
         let name = CString::new("cef-rs-frames").expect("static memfd name has no NUL");
         #[cfg(target_os = "linux")]
         let fd = unsafe {
-            libc::syscall(libc::SYS_memfd_create, name.as_ptr(), libc::MFD_CLOEXEC as libc::c_uint) as i32
+            libc::syscall(
+                libc::SYS_memfd_create,
+                name.as_ptr(),
+                libc::MFD_CLOEXEC as libc::c_uint,
+            ) as i32
         };
         #[cfg(not(target_os = "linux"))]
         let fd: i32 = {
@@ -147,7 +169,9 @@ impl ShmPool {
 
         if unsafe { libc::ftruncate(fd, total_bytes as libc::off_t) } != 0 {
             let err = std::io::Error::last_os_error();
-            unsafe { libc::close(fd); }
+            unsafe {
+                libc::close(fd);
+            }
             return Err(StructuredError::new(
                 ErrorCode::InternalError,
                 format!("ftruncate({total_bytes}) on memfd failed: {err}"),
@@ -168,7 +192,9 @@ impl ShmPool {
         };
         if mapped == libc::MAP_FAILED {
             let err = std::io::Error::last_os_error();
-            unsafe { libc::close(fd); }
+            unsafe {
+                libc::close(fd);
+            }
             return Err(StructuredError::new(
                 ErrorCode::InternalError,
                 format!("mmap({total_bytes}) on memfd failed: {err}"),
@@ -221,6 +247,10 @@ impl ShmPool {
                 self.free_slots.push_back(slot_id);
             }
         }
+    }
+
+    pub fn is_in_use(&self, slot_id: usize) -> bool {
+        self.in_use.get(slot_id).copied().unwrap_or(false)
     }
 
     pub fn slot_slice(&self, slot_id: usize) -> &[u8] {

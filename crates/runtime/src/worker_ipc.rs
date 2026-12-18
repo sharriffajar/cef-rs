@@ -63,7 +63,11 @@ pub fn plan_child_fd_ops_multi(mappings: &[(i32, i32)], close_fds: &[i32]) -> Ve
         let collides = src != target
             && (src == libc::STDOUT_FILENO || mappings.iter().any(|&(_, t)| t == src));
         if collides {
-            ops.push(MultiFdOp::StageToTemp { slot, from: src, min_fd });
+            ops.push(MultiFdOp::StageToTemp {
+                slot,
+                from: src,
+                min_fd,
+            });
             staged[slot] = true;
         }
     }
@@ -75,7 +79,10 @@ pub fn plan_child_fd_ops_multi(mappings: &[(i32, i32)], close_fds: &[i32]) -> Ve
             ops.push(MultiFdOp::ClearCloexec(target));
             ops.push(MultiFdOp::CloseTemp(slot));
         } else if src != target {
-            ops.push(MultiFdOp::Dup2 { from: src, to: target });
+            ops.push(MultiFdOp::Dup2 {
+                from: src,
+                to: target,
+            });
             ops.push(MultiFdOp::ClearCloexec(target));
         } else {
             ops.push(MultiFdOp::ClearCloexec(target));
@@ -190,16 +197,17 @@ impl WorkerProcess {
             )
         })?;
         let mut line = String::new();
+        let mut line_no: u64 = 0;
         loop {
             line.clear();
             match reader.read_line(&mut line) {
                 Ok(0) => return Ok(()),
                 Ok(_) => {
+                    line_no += 1;
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
-                        if let Ok(msg) = serde_json::from_str::<WorkerMessage>(trimmed) {
-                            on_message(msg);
-                        }
+                        let msg = parse_worker_message_line(trimmed, line_no)?;
+                        on_message(msg);
                     }
                 }
                 Err(err) => {
@@ -220,7 +228,10 @@ impl WorkerProcess {
         Ok(status)
     }
 
-    pub fn wait_or_terminate(&mut self, timeout: Duration) -> std::io::Result<Option<std::process::ExitStatus>> {
+    pub fn wait_or_terminate(
+        &mut self,
+        timeout: Duration,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
         if self.reaped {
             return Ok(None);
         }
@@ -264,9 +275,28 @@ impl Drop for WorkerProcess {
     }
 }
 
+/// Parses one NDJSON progress line from the worker, returning a structured error instead of
+/// silently dropping malformed or protocol-mismatched messages.
+pub(crate) fn parse_worker_message_line(
+    trimmed: &str,
+    line_no: u64,
+) -> RenderResult<WorkerMessage> {
+    serde_json::from_str::<WorkerMessage>(trimmed).map_err(|err| {
+        let preview: String = trimmed.chars().take(160).collect();
+        StructuredError::new(
+            ErrorCode::InternalError,
+            format!("Malformed worker IPC message on line {line_no}: {err} (payload: {preview})"),
+            "Rebuild and reinstall cef-rs-worker from the same revision as cef-rs-renderer.",
+            false,
+        )
+    })
+}
+
 pub fn signal_process_group(pgid: i32, sig: i32) {
     if pgid > 0 {
-        unsafe { libc::kill(-pgid, sig); }
+        unsafe {
+            libc::kill(-pgid, sig);
+        }
     }
 }
 
@@ -275,7 +305,10 @@ fn create_pipe() -> RenderResult<(i32, i32)> {
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         return Err(StructuredError::new(
             ErrorCode::InternalError,
-            format!("Failed creating POSIX IPC pipe: {}", std::io::Error::last_os_error()),
+            format!(
+                "Failed creating POSIX IPC pipe: {}",
+                std::io::Error::last_os_error()
+            ),
             "Inspect OS file descriptor limits (ulimit -n).",
             true,
         ));
@@ -284,22 +317,29 @@ fn create_pipe() -> RenderResult<(i32, i32)> {
 }
 
 pub fn spawn_worker(spec: &WorkerSpawnSpec) -> RenderResult<WorkerProcess> {
-    let cache_dir = tempfile::Builder::new().prefix("cef-w-").tempdir().map_err(|err| {
-        StructuredError::new(
-            ErrorCode::InternalError,
-            format!("Failed creating per-worker cache TempDir: {err}"),
-            "Check temp directory permissions and disk space.",
-            true,
-        )
-    })?;
+    let cache_dir = tempfile::Builder::new()
+        .prefix("cef-w-")
+        .tempdir()
+        .map_err(|err| {
+            StructuredError::new(
+                ErrorCode::InternalError,
+                format!("Failed creating per-worker cache TempDir: {err}"),
+                "Check temp directory permissions and disk space.",
+                true,
+            )
+        })?;
 
     let (prog_read, prog_write) = create_pipe()?;
-    unsafe { libc::fcntl(prog_read, libc::F_SETFD, libc::FD_CLOEXEC); }
+    unsafe {
+        libc::fcntl(prog_read, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
 
     let cmd_pipe = if spec.enable_cmd_pipe {
         match create_pipe() {
             Ok((r, w)) => {
-                unsafe { libc::fcntl(w, libc::F_SETFD, libc::FD_CLOEXEC); }
+                unsafe {
+                    libc::fcntl(w, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
                 Some((r, w))
             }
             Err(err) => {
@@ -329,15 +369,14 @@ pub fn spawn_worker(spec: &WorkerSpawnSpec) -> RenderResult<WorkerProcess> {
     let parent_pid = unsafe { libc::getpid() };
 
     let mut cmd = Command::new(&spec.worker_binary);
-    cmd.args(&spec.args)
-        .args([
-            "--cef-dir",
-            &spec.cef_dir.to_string_lossy(),
-            "--cache-dir",
-            &cache_dir.path().to_string_lossy(),
-            "--progress-fd",
-            &PROGRESS_TARGET_FD.to_string(),
-        ]);
+    cmd.args(&spec.args).args([
+        "--cef-dir",
+        &spec.cef_dir.to_string_lossy(),
+        "--cache-dir",
+        &cache_dir.path().to_string_lossy(),
+        "--progress-fd",
+        &PROGRESS_TARGET_FD.to_string(),
+    ]);
 
     if cmd_pipe.is_some() {
         cmd.args(["--cmd-fd", &CMD_TARGET_FD.to_string()]);
@@ -382,7 +421,8 @@ pub fn spawn_worker(spec: &WorkerSpawnSpec) -> RenderResult<WorkerProcess> {
                         }
                     }
                     MultiFdOp::Dup2FromTemp { slot, to } => {
-                        if slot >= temps.len() || temps[slot] < 0 || libc::dup2(temps[slot], to) < 0 {
+                        if slot >= temps.len() || temps[slot] < 0 || libc::dup2(temps[slot], to) < 0
+                        {
                             libc::_exit(1);
                         }
                     }
@@ -422,7 +462,10 @@ pub fn spawn_worker(spec: &WorkerSpawnSpec) -> RenderResult<WorkerProcess> {
         };
         StructuredError::new(
             code,
-            format!("Failed spawning cef-rs-worker '{}': {err}", spec.worker_binary.display()),
+            format!(
+                "Failed spawning cef-rs-worker '{}': {err}",
+                spec.worker_binary.display()
+            ),
             "Build `cargo build -p cef-rs-worker` and run `cef-rs-renderer doctor`.",
             false,
         )
@@ -447,4 +490,39 @@ pub fn spawn_worker(spec: &WorkerSpawnSpec) -> RenderResult<WorkerProcess> {
         _cache_dir: cache_dir,
         reaped: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cef_rs_core::WORKER_PROTOCOL_VERSION;
+
+    #[test]
+    fn parse_worker_message_line_reports_malformed_and_versioned_payloads() {
+        let ready = serde_json::to_string(&WorkerMessage::WorkerReady {
+            tabs: 2,
+            protocol_version: WORKER_PROTOCOL_VERSION,
+        })
+        .unwrap();
+        match parse_worker_message_line(&ready, 1).unwrap() {
+            WorkerMessage::WorkerReady {
+                tabs,
+                protocol_version,
+            } => {
+                assert_eq!(tabs, 2);
+                assert_eq!(protocol_version, WORKER_PROTOCOL_VERSION);
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+
+        let legacy = r#"{"type":"worker_ready","tabs":2}"#;
+        let err = parse_worker_message_line(legacy, 4).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InternalError);
+        assert!(err.message.contains("line 4"));
+        assert!(err.message.contains("worker_ready"));
+
+        let garbage = parse_worker_message_line("not-json", 9).unwrap_err();
+        assert_eq!(garbage.code, ErrorCode::InternalError);
+        assert!(garbage.message.contains("line 9"));
+    }
 }

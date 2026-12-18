@@ -10,6 +10,31 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  lint-and-policy:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain with rustfmt & clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy pure-Rust workspace
+        run: cargo clippy --workspace --exclude cef-rs-worker --all-targets --locked -- -D warnings
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Check licenses, advisories, bans, and sources
+        run: cargo deny check
+
   test-and-smoke:
     runs-on: ubuntu-24.04
     steps:
@@ -25,8 +50,10 @@ jobs:
             libxcb1 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
             libpango-1.0-0 libcairo2 fontconfig fonts-liberation ffmpeg
 
-      - name: Install Rust stable toolchain
+      - name: Install Rust stable toolchain with clippy
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
@@ -56,16 +83,14 @@ jobs:
           cargo build --locked -p cef-rs-worker
           cargo test --locked -p cef-rs-worker
 
-      - name: End-to-end smoke test (doctor + render-frame)
+      - name: Clippy cef-rs-worker
+        env:
+          CEF_PATH: ${{ github.workspace }}/.cef/linux64
+        run: cargo clippy -p cef-rs-worker --all-targets --locked -- -D warnings
+
+      - name: End-to-end smoke test (doctor + deterministic preview + MP4 assertions)
         env:
           CEF_PATH: ${{ github.workspace }}/.cef/linux64
         run: |
           ./target/debug/cef-rs-renderer doctor --cef-dir "$CEF_PATH" --json
-          ./target/debug/cef-rs-renderer render-frame \
-            --cef-dir "$CEF_PATH" \
-            --allow-file-root "${{ github.workspace }}/js-bridge" \
-            --url "file://${{ github.workspace }}/js-bridge/test-scene.html" \
-            --frame 0 --frame 15 \
-            --width 640 --height 360 --fps 30 \
-            --output /tmp/ci-preview.png \
-            --overwrite --json
+          ./scripts/ci-smoke.sh ./target/debug/cef-rs-renderer "$CEF_PATH" "$PWD/js-bridge"

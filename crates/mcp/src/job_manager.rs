@@ -34,7 +34,10 @@ impl ManagerInner {
         if self.active_slots >= self.max_concurrent_jobs {
             return Err(StructuredError::new(
                 ErrorCode::JobCapacityExceeded,
-                format!("Active render capacity ({}) is full.", self.max_concurrent_jobs),
+                format!(
+                    "Active render capacity ({}) is full.",
+                    self.max_concurrent_jobs
+                ),
                 hint,
                 true,
             ));
@@ -89,12 +92,21 @@ impl JobManager {
         }
 
         let ctx = self.ctx.clone();
-        let bound_ms = job.frame_timeout_ms.saturating_mul(job.frames.len() as u64).saturating_add(15_000);
+        let bound_ms = job
+            .frame_timeout_ms
+            .saturating_mul(job.frames.len() as u64)
+            .saturating_add(15_000);
         let cancel_for_task = Arc::clone(&cancel);
-        let task = tokio::task::spawn_blocking(move || run_preview_job(&ctx, &job, cancel_for_task));
+        let task =
+            tokio::task::spawn_blocking(move || run_preview_job(&ctx, &job, cancel_for_task));
         let outcome = match tokio::time::timeout(Duration::from_millis(bound_ms), task).await {
             Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(StructuredError::new(ErrorCode::InternalError, "Preview worker task panicked.", "Inspect stderr logs and retry.", true)),
+            Ok(Err(_)) => Err(StructuredError::new(
+                ErrorCode::InternalError,
+                "Preview worker task panicked.",
+                "Inspect stderr logs and retry.",
+                true,
+            )),
             Err(_) => {
                 cancel.cancel();
                 Err(StructuredError::new(
@@ -108,7 +120,8 @@ impl JobManager {
 
         let mut g = self.inner.lock().await;
         g.active_slots = g.active_slots.saturating_sub(1);
-        g.active_preview_cancels.retain(|c| !Arc::ptr_eq(c, &cancel));
+        g.active_preview_cancels
+            .retain(|c| !Arc::ptr_eq(c, &cancel));
         outcome
     }
 
@@ -132,25 +145,51 @@ impl JobManager {
         {
             let mut g = self.inner.lock().await;
             g.acquire_slot("Poll get_render_status, cancel via cancel_render_job, or raise --max-concurrent-jobs.")?;
-            g.jobs.insert(job_id.clone(), TrackedJob { status: initial_status.clone(), cancel: Arc::clone(&cancel), handle: None });
+            g.jobs.insert(
+                job_id.clone(),
+                TrackedJob {
+                    status: initial_status.clone(),
+                    cancel: Arc::clone(&cancel),
+                    handle: None,
+                },
+            );
         }
 
-        let (inner_ref, ctx, id_bg, cancel_bg) = (Arc::clone(&self.inner), self.ctx.clone(), job_id.clone(), Arc::clone(&cancel));
-        let (rt, inner_p, id_p) = (tokio::runtime::Handle::current(), Arc::clone(&self.inner), job_id.clone());
+        let (inner_ref, ctx, id_bg, cancel_bg) = (
+            Arc::clone(&self.inner),
+            self.ctx.clone(),
+            job_id.clone(),
+            Arc::clone(&cancel),
+        );
+        let (progress_tx, mut progress_rx) =
+            tokio::sync::watch::channel::<Option<ProgressEvent>>(None);
+        let progress_inner = Arc::clone(&self.inner);
+        let progress_id = job_id.clone();
+        let _progress_task = tokio::spawn(async move {
+            while progress_rx.changed().await.is_ok() {
+                let event = progress_rx.borrow_and_update().clone();
+                if let Some(ev) = event {
+                    let mut g = progress_inner.lock().await;
+                    if let Some(tracked) = g.jobs.get_mut(&progress_id) {
+                        if tracked.status.status == JobState::Running {
+                            tracked.status.completed_frames = ev.completed_frames;
+                            tracked.status.fps = ev.fps;
+                            tracked.status.eta_sec = ev.eta_sec;
+                        }
+                    }
+                }
+            }
+        });
 
         let progress_cb = Arc::new(move |ev: ProgressEvent| {
-            let (inner, id) = (Arc::clone(&inner_p), id_p.clone());
-            rt.spawn(async move {
-                if let Some(tracked) = inner.lock().await.jobs.get_mut(&id) {
-                    tracked.status.completed_frames = ev.completed_frames;
-                    tracked.status.fps = ev.fps;
-                    tracked.status.eta_sec = ev.eta_sec;
-                }
-            });
+            let _ = progress_tx.send(Some(ev));
         });
 
         let handle = tokio::spawn(async move {
-            let result = tokio::task::spawn_blocking(move || run_render_job(&ctx, &job, cancel_bg, Some(progress_cb))).await;
+            let result = tokio::task::spawn_blocking(move || {
+                run_render_job(&ctx, &job, cancel_bg, Some(progress_cb))
+            })
+            .await;
             let mut g = inner_ref.lock().await;
             g.active_slots = g.active_slots.saturating_sub(1);
             if let Some(tracked) = g.jobs.get_mut(&id_bg) {
@@ -162,12 +201,21 @@ impl JobManager {
                     }
                     Ok(Err(err)) => {
                         tracked.status.js_console_errors = err.js_console_errors.clone();
-                        tracked.status.status = if err.code == ErrorCode::JobCancelled { JobState::Cancelled } else { JobState::Failed };
+                        tracked.status.status = if err.code == ErrorCode::JobCancelled {
+                            JobState::Cancelled
+                        } else {
+                            JobState::Failed
+                        };
                         tracked.status.error = Some(err);
                     }
                     Err(_) => {
                         tracked.status.status = JobState::Failed;
-                        tracked.status.error = Some(StructuredError::new(ErrorCode::InternalError, "Background render task panicked.", "Retry.", true));
+                        tracked.status.error = Some(StructuredError::new(
+                            ErrorCode::InternalError,
+                            "Background render task panicked.",
+                            "Retry.",
+                            true,
+                        ));
                     }
                 }
                 tracked.status.poll_after_ms = 0;
@@ -189,14 +237,26 @@ impl JobManager {
             .jobs
             .get(job_id)
             .map(|t| t.status.clone())
-            .ok_or_else(|| StructuredError::new(ErrorCode::JobNotFound, format!("Render job '{job_id}' was not found."), "Call list_render_jobs.", false))
+            .ok_or_else(|| {
+                StructuredError::new(
+                    ErrorCode::JobNotFound,
+                    format!("Render job '{job_id}' was not found."),
+                    "Call list_render_jobs.",
+                    false,
+                )
+            })
     }
 
     pub async fn cancel_job(&self, job_id: &str) -> RenderResult<JobStatus> {
         let (status, cancel) = {
             let mut g = self.inner.lock().await;
             let tracked = g.jobs.get_mut(job_id).ok_or_else(|| {
-                StructuredError::new(ErrorCode::JobNotFound, format!("Render job '{job_id}' was not found."), "Call list_render_jobs.", false)
+                StructuredError::new(
+                    ErrorCode::JobNotFound,
+                    format!("Render job '{job_id}' was not found."),
+                    "Call list_render_jobs.",
+                    false,
+                )
             })?;
             if tracked.status.status.is_terminal() {
                 return Ok(tracked.status.clone());
@@ -214,7 +274,13 @@ impl JobManager {
     }
 
     pub async fn list_jobs(&self) -> Vec<JobStatus> {
-        self.inner.lock().await.jobs.values().map(|t| t.status.clone()).collect()
+        self.inner
+            .lock()
+            .await
+            .jobs
+            .values()
+            .map(|t| t.status.clone())
+            .collect()
     }
 
     pub async fn shutdown_all(&self) {
@@ -242,7 +308,10 @@ impl JobManager {
                 let _ = h.await;
             }
         };
-        if tokio::time::timeout(Duration::from_secs(3), wait_all).await.is_err() {
+        if tokio::time::timeout(Duration::from_secs(3), wait_all)
+            .await
+            .is_err()
+        {
             for c in &cancels {
                 c.escalate_sigkill();
             }

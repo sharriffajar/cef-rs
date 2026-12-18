@@ -30,9 +30,15 @@ impl ErrorCode {
         match self {
             Self::InternalError => 1,
             Self::CefNotFound | Self::FfmpegNotFound | Self::MissingSharedLibs => 10,
-            Self::PageLoadFailed | Self::BridgeNotReady | Self::JsRuntimeError | Self::FrameTimeout => 11,
+            Self::PageLoadFailed
+            | Self::BridgeNotReady
+            | Self::JsRuntimeError
+            | Self::FrameTimeout => 11,
             Self::EncoderFailed | Self::ConcatFailed => 12,
-            Self::InvalidArguments | Self::SecurityPolicyDenied | Self::JobCapacityExceeded | Self::JobNotFound => 13,
+            Self::InvalidArguments
+            | Self::SecurityPolicyDenied
+            | Self::JobCapacityExceeded
+            | Self::JobNotFound => 13,
             Self::JobCancelled => 14,
         }
     }
@@ -80,7 +86,11 @@ impl StructuredError {
 
 impl fmt::Display for StructuredError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "[{:?} (exit {})] {} (hint: {})", self.code, self.exit_code, self.message, self.hint)
+        write!(
+            f,
+            "[{:?} (exit {})] {} (hint: {})",
+            self.code, self.exit_code, self.message, self.hint
+        )
     }
 }
 

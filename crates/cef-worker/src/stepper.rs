@@ -98,7 +98,13 @@ impl ProgressWriter {
 }
 
 enum EncoderCommand {
-    Frame { frame_index: u32, buffer: Vec<u8>, width: u32, height: u32 },
+    Frame {
+        frame_index: u32,
+        path: PathBuf,
+        buffer: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
     Finish,
     Abort,
 }
@@ -107,14 +113,21 @@ enum EncoderCommand {
 pub struct BackgroundEncoder {
     tx: Option<mpsc::Sender<EncoderCommand>>,
     recycle_rx: mpsc::Receiver<Vec<u8>>,
+    completed_rx: mpsc::Receiver<(u32, PathBuf)>,
     error_slot: Arc<Mutex<Option<(u32, StructuredError)>>>,
     handle: Option<JoinHandle<Result<(), StructuredError>>>,
 }
 
 impl BackgroundEncoder {
-    pub fn spawn(mut sink: Box<dyn FrameSink>, width: u32, height: u32, pump_signal: Arc<PumpSignal>) -> Self {
+    pub fn spawn(
+        mut sink: Box<dyn FrameSink>,
+        width: u32,
+        height: u32,
+        pump_signal: Arc<PumpSignal>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let (recycle_tx, recycle_rx) = mpsc::channel();
+        let (completed_tx, completed_rx) = mpsc::channel();
         let error_slot = Arc::new(Mutex::new(None));
         let err_clone = Arc::clone(&error_slot);
 
@@ -126,13 +139,20 @@ impl BackgroundEncoder {
         let handle = std::thread::spawn(move || -> Result<(), StructuredError> {
             while let Ok(cmd) = rx.recv() {
                 match cmd {
-                    EncoderCommand::Frame { frame_index, buffer, width, height } => {
+                    EncoderCommand::Frame {
+                        frame_index,
+                        path,
+                        buffer,
+                        width,
+                        height,
+                    } => {
                         if let Err(err) = sink.write_frame(frame_index, &buffer, width, height) {
                             *err_clone.lock().unwrap() = Some((frame_index, err.clone()));
                             pump_signal.schedule_work(0);
                             sink.abort();
                             return Err(err);
                         }
+                        let _ = completed_tx.send((frame_index, path));
                         let _ = recycle_tx.send(buffer);
                         pump_signal.notify_buffer_freed();
                     }
@@ -147,29 +167,59 @@ impl BackgroundEncoder {
             Ok(())
         });
 
-        Self { tx: Some(tx), recycle_rx, error_slot, handle: Some(handle) }
+        Self {
+            tx: Some(tx),
+            recycle_rx,
+            completed_rx,
+            error_slot,
+            handle: Some(handle),
+        }
     }
 
     pub fn try_acquire_buffer(&self) -> Option<Vec<u8>> {
         self.recycle_rx.try_recv().ok()
     }
 
-    pub fn submit_frame(&self, frame_index: u32, buffer: Vec<u8>, width: u32, height: u32) -> bool {
-        self.tx
-            .as_ref()
-            .is_some_and(|tx| tx.send(EncoderCommand::Frame { frame_index, buffer, width, height }).is_ok())
+    pub fn submit_frame(
+        &self,
+        frame_index: u32,
+        path: PathBuf,
+        buffer: Vec<u8>,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        self.tx.as_ref().is_some_and(|tx| {
+            tx.send(EncoderCommand::Frame {
+                frame_index,
+                path,
+                buffer,
+                width,
+                height,
+            })
+            .is_ok()
+        })
+    }
+
+    pub fn take_completed(&self) -> Vec<(u32, PathBuf)> {
+        let mut completed = Vec::new();
+        while let Ok(item) = self.completed_rx.try_recv() {
+            completed.push(item);
+        }
+        completed
     }
 
     pub fn take_error(&self) -> Option<(u32, StructuredError)> {
         self.error_slot.lock().unwrap().take()
     }
 
-    pub fn finish(mut self) -> Result<(), StructuredError> {
+    pub fn finish(mut self) -> Result<Vec<(u32, PathBuf)>, StructuredError> {
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(EncoderCommand::Finish);
         }
-        match self.handle.take().map(JoinHandle::join) {
-            Some(Ok(res)) => res,
+        let joined = self.handle.take().map(JoinHandle::join);
+        let result = match joined {
+            Some(Ok(Ok(()))) => Ok(()),
+            Some(Ok(Err(err))) => Err(err),
             Some(Err(_)) => Err(StructuredError::new(
                 ErrorCode::EncoderFailed,
                 "Background preview encoder thread panicked.",
@@ -177,7 +227,8 @@ impl BackgroundEncoder {
                 false,
             )),
             None => Ok(()),
-        }
+        };
+        result.map(|()| self.take_completed())
     }
 
     pub fn abort(mut self) {
@@ -193,7 +244,11 @@ impl BackgroundEncoder {
 #[derive(Debug, PartialEq, Eq)]
 pub enum StepperAction {
     None,
-    SeekFrame { frame: u32, fps: u32, total_frames: Option<u32> },
+    SeekFrame {
+        frame: u32,
+        fps: u32,
+        total_frames: Option<u32>,
+    },
     CommitBeginFrame,
     TriggerPaint,
     FallbackInvalidate,
@@ -292,6 +347,25 @@ impl FrameStepper {
         self.progress.lock().unwrap().send(msg);
     }
 
+    fn emit_preview_written(&mut self, completed: Vec<(u32, PathBuf)>) {
+        for (frame, path) in completed {
+            self.emit(&WorkerMessage::PreviewWritten {
+                tab_id: self.tab_id,
+                frame,
+                path,
+            });
+        }
+    }
+
+    fn drain_preview_completions(&mut self) {
+        let completed = self
+            .encoder
+            .as_ref()
+            .map(BackgroundEncoder::take_completed)
+            .unwrap_or_default();
+        self.emit_preview_written(completed);
+    }
+
     fn transition(&mut self, next: StepperState) {
         let now = Instant::now();
         self.state = next;
@@ -316,7 +390,10 @@ impl FrameStepper {
         }
         let err = StructuredError::new(
             ErrorCode::PageLoadFailed,
-            format!("Main frame failed to load on tab {}: {error_text}", self.tab_id),
+            format!(
+                "Main frame failed to load on tab {}: {error_text}",
+                self.tab_id
+            ),
             "Verify the scene URL is reachable and allowed by --allow-origin / --allow-file-root.",
             true,
         )
@@ -340,13 +417,19 @@ impl FrameStepper {
                 .trim()
                 .parse::<u32>()
                 .ok()
-                .filter(|&f| matches!(self.state, StepperState::Seeking { frame, .. } if frame == f))
+                .filter(
+                    |&f| matches!(self.state, StepperState::Seeking { frame, .. } if frame == f),
+                )
                 .map_or(StepperAction::None, |_| StepperAction::CommitBeginFrame);
             return (true, action);
         }
         if let Some(rest) = message.strip_prefix("__CEF_FRAME_READY__:") {
             if let Ok(frame) = rest.trim().parse::<u32>() {
-                if let StepperState::Seeking { frame: cur, slot_id } = self.state {
+                if let StepperState::Seeking {
+                    frame: cur,
+                    slot_id,
+                } = self.state
+                {
                     if cur == frame {
                         self.transition(StepperState::AwaitingPaint { frame, slot_id });
                         return (true, StepperAction::TriggerPaint);
@@ -389,7 +472,9 @@ impl FrameStepper {
         match self.mode {
             WorkerMode::Render => {
                 self.transition(StepperState::Idle);
-                self.emit(&WorkerMessage::TabReady { tab_id: self.tab_id });
+                self.emit(&WorkerMessage::TabReady {
+                    tab_id: self.tab_id,
+                });
                 StepperAction::None
             }
             WorkerMode::Preview => self.advance_preview_queue(),
@@ -461,7 +546,12 @@ impl FrameStepper {
         self.start_frame(frame, 0)
     }
 
-    pub fn on_paint(&mut self, paint_width: u32, paint_height: u32, buffer: &[u8]) -> StepperAction {
+    pub fn on_paint(
+        &mut self,
+        paint_width: u32,
+        paint_height: u32,
+        buffer: &[u8],
+    ) -> StepperAction {
         let StepperState::AwaitingPaint { frame, slot_id } = self.state else {
             return StepperAction::None;
         };
@@ -501,10 +591,15 @@ impl FrameStepper {
                 StepperAction::None
             }
             WorkerMode::Preview => {
+                let path = self
+                    .preview_paths
+                    .get(self.frame_counter)
+                    .cloned()
+                    .unwrap_or_else(|| PathBuf::from(format!("frame_{frame:06}.png")));
                 if let Some(mut slot) = self.reserved_buffer.take() {
                     slot.copy_from_slice(buffer);
                     if let Some(enc) = &self.encoder {
-                        if !enc.submit_frame(frame, slot, self.width, self.height) {
+                        if !enc.submit_frame(frame, path, slot, self.width, self.height) {
                             return self.fail(
                                 StructuredError::new(
                                     ErrorCode::EncoderFailed,
@@ -517,16 +612,6 @@ impl FrameStepper {
                         }
                     }
                 }
-                let path = self
-                    .preview_paths
-                    .get(self.frame_counter)
-                    .cloned()
-                    .unwrap_or_else(|| PathBuf::from(format!("frame_{frame:06}.png")));
-                self.emit(&WorkerMessage::PreviewWritten {
-                    tab_id: self.tab_id,
-                    frame,
-                    path,
-                });
                 self.frame_counter += 1;
                 self.advance_preview_queue()
             }
@@ -541,10 +626,15 @@ impl FrameStepper {
     ///   - `AwaitingPaint { .. }` -> `FallbackInvalidate`
     /// And emits per-state `FRAME_TIMEOUT` messages (`waiting_for_buffer`, `seeking`, `awaiting_paint`).
     pub fn tick(&mut self) -> StepperAction {
+        self.drain_preview_completions();
         if self.is_terminal() || self.state == StepperState::Idle {
             return StepperAction::None;
         }
-        if let Some((failed_frame, err)) = self.encoder.as_ref().and_then(BackgroundEncoder::take_error) {
+        if let Some((failed_frame, err)) = self
+            .encoder
+            .as_ref()
+            .and_then(BackgroundEncoder::take_error)
+        {
             return self.fail(
                 err.with_failed_frame(Some(failed_frame))
                     .with_js_console_errors(self.console_errors.to_vec()),
@@ -659,10 +749,13 @@ impl FrameStepper {
             return Err(err);
         }
         if let Some(enc) = self.encoder.take() {
-            if let Err(err) = enc.finish() {
-                self.fatal_error = Some(err.clone());
-                self.emit(&WorkerMessage::Error(err.clone()));
-                return Err(err);
+            match enc.finish() {
+                Ok(completed) => self.emit_preview_written(completed),
+                Err(err) => {
+                    self.fatal_error = Some(err.clone());
+                    self.emit(&WorkerMessage::Error(err.clone()));
+                    return Err(err);
+                }
             }
         }
         if self.mode == WorkerMode::Preview {
@@ -708,7 +801,11 @@ mod tests {
         }
     }
 
-    fn make_render_stepper(tab_id: usize, bridge_mode: BridgeMode, timeout_ms: u64) -> FrameStepper {
+    fn make_render_stepper(
+        tab_id: usize,
+        bridge_mode: BridgeMode,
+        timeout_ms: u64,
+    ) -> FrameStepper {
         FrameStepper::new(
             tab_id,
             WorkerMode::Render,
@@ -736,8 +833,10 @@ mod tests {
 
         for run in 0..200 {
             let len = rng.range(1, 20) as usize;
-            let frames: Vec<u32> = (0..len).map(|i| (i as u32) * 3 + (run as u32 % 5)).collect();
-            let use_two_phase = run % 2 == 0;
+            let frames: Vec<u32> = (0..len)
+                .map(|i| (i as u32) * 3 + (run as u32 % 5))
+                .collect();
+            let use_two_phase = run.is_multiple_of(2);
             let mut s = make_render_stepper(run % 4, BridgeMode::Required, 5_000);
 
             assert_eq!(s.on_paint(4, 4, &valid_buf), StepperAction::None);
@@ -745,9 +844,15 @@ mod tests {
 
             if run % 4 < 2 {
                 assert_eq!(s.on_load_end(), StepperAction::None);
-                assert_eq!(s.on_console_message(false, "__CEF_BRIDGE_READY__").1, StepperAction::None);
+                assert_eq!(
+                    s.on_console_message(false, "__CEF_BRIDGE_READY__").1,
+                    StepperAction::None
+                );
             } else {
-                assert_eq!(s.on_console_message(false, "__CEF_BRIDGE_READY__").1, StepperAction::None);
+                assert_eq!(
+                    s.on_console_message(false, "__CEF_BRIDGE_READY__").1,
+                    StepperAction::None
+                );
                 assert_eq!(s.on_load_end(), StepperAction::None);
             }
             assert_eq!(s.state, StepperState::Idle);
@@ -759,23 +864,47 @@ mod tests {
                 let slot_id = idx % 6;
                 assert_eq!(
                     s.assign_frame(f, slot_id),
-                    StepperAction::SeekFrame { frame: f, fps: 30, total_frames: Some(100) }
+                    StepperAction::SeekFrame {
+                        frame: f,
+                        fps: 30,
+                        total_frames: Some(100)
+                    }
                 );
                 assert_eq!(s.state, StepperState::Seeking { frame: f, slot_id });
 
                 let wrong = f.wrapping_add(999);
-                assert_eq!(s.on_console_message(false, &format!("__CEF_FRAME_SEEKED__:{wrong}")).1, StepperAction::None);
-                assert_eq!(s.on_console_message(false, &format!("__CEF_FRAME_READY__:{wrong}")).1, StepperAction::None);
+                assert_eq!(
+                    s.on_console_message(false, &format!("__CEF_FRAME_SEEKED__:{wrong}"))
+                        .1,
+                    StepperAction::None
+                );
+                assert_eq!(
+                    s.on_console_message(false, &format!("__CEF_FRAME_READY__:{wrong}"))
+                        .1,
+                    StepperAction::None
+                );
                 assert_eq!(s.on_paint(4, 4, &valid_buf), StepperAction::None);
 
                 if use_two_phase {
-                    assert_eq!(s.on_console_message(false, &format!("__CEF_FRAME_SEEKED__:{f}")).1, StepperAction::CommitBeginFrame);
+                    assert_eq!(
+                        s.on_console_message(false, &format!("__CEF_FRAME_SEEKED__:{f}"))
+                            .1,
+                        StepperAction::CommitBeginFrame
+                    );
                     assert_eq!(s.on_paint(4, 4, &valid_buf), StepperAction::None);
-                    assert_eq!(s.on_console_message(false, &format!("__CEF_FRAME_COMMIT__:{f}")).1, StepperAction::CommitBeginFrame);
+                    assert_eq!(
+                        s.on_console_message(false, &format!("__CEF_FRAME_COMMIT__:{f}"))
+                            .1,
+                        StepperAction::CommitBeginFrame
+                    );
                     assert_eq!(s.on_paint(4, 4, &valid_buf), StepperAction::None);
                 }
 
-                assert_eq!(s.on_console_message(false, &format!("__CEF_FRAME_READY__:{f}")).1, StepperAction::TriggerPaint);
+                assert_eq!(
+                    s.on_console_message(false, &format!("__CEF_FRAME_READY__:{f}"))
+                        .1,
+                    StepperAction::TriggerPaint
+                );
                 assert_eq!(s.state, StepperState::AwaitingPaint { frame: f, slot_id });
 
                 assert_eq!(s.on_paint(4, 4, &valid_buf), StepperAction::None);
@@ -793,7 +922,13 @@ mod tests {
         s.on_load_end();
         s.on_console_message(false, "__CEF_BRIDGE_READY__");
         s.assign_frame(15, 2);
-        assert_eq!(s.state, StepperState::Seeking { frame: 15, slot_id: 2 });
+        assert_eq!(
+            s.state,
+            StepperState::Seeking {
+                frame: 15,
+                slot_id: 2
+            }
+        );
 
         // Before 80ms -> no retry.
         s.last_retry_at = Instant::now() - Duration::from_millis(40);
@@ -812,7 +947,10 @@ mod tests {
         assert_eq!(s.retry_count, 2);
 
         // Transition to AwaitingPaint resets retry_count to 0 -> 80ms then 150ms FallbackInvalidate.
-        assert_eq!(s.on_console_message(false, "__CEF_FRAME_READY__:15").1, StepperAction::TriggerPaint);
+        assert_eq!(
+            s.on_console_message(false, "__CEF_FRAME_READY__:15").1,
+            StepperAction::TriggerPaint
+        );
         assert_eq!(s.retry_count, 0);
 
         s.last_retry_at = Instant::now() - Duration::from_millis(85);
@@ -835,21 +973,42 @@ mod tests {
         s_buf.state = StepperState::WaitingForBuffer(3);
         s_buf.state_entered_at = Instant::now() - Duration::from_millis(100);
         assert_eq!(s_buf.tick(), StepperAction::AbortAll);
-        assert!(s_buf.fatal_error.as_ref().unwrap().message.contains("waiting_for_buffer"));
+        assert!(s_buf
+            .fatal_error
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("waiting_for_buffer"));
 
         // 2. seeking
         let mut s_seek = make_render_stepper(0, BridgeMode::Required, 50);
-        s_seek.state = StepperState::Seeking { frame: 7, slot_id: 0 };
+        s_seek.state = StepperState::Seeking {
+            frame: 7,
+            slot_id: 0,
+        };
         s_seek.state_entered_at = Instant::now() - Duration::from_millis(100);
         assert_eq!(s_seek.tick(), StepperAction::AbortAll);
-        assert!(s_seek.fatal_error.as_ref().unwrap().message.contains("seeking"));
+        assert!(s_seek
+            .fatal_error
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("seeking"));
 
         // 3. awaiting_paint
         let mut s_paint = make_render_stepper(0, BridgeMode::Required, 50);
-        s_paint.state = StepperState::AwaitingPaint { frame: 9, slot_id: 1 };
+        s_paint.state = StepperState::AwaitingPaint {
+            frame: 9,
+            slot_id: 1,
+        };
         s_paint.state_entered_at = Instant::now() - Duration::from_millis(100);
         assert_eq!(s_paint.tick(), StepperAction::AbortAll);
-        assert!(s_paint.fatal_error.as_ref().unwrap().message.contains("awaiting_paint"));
+        assert!(s_paint
+            .fatal_error
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("awaiting_paint"));
     }
 
     /// Proof: Terminal state monotonicity and lossless `parse_bridge_error_payload`.
@@ -861,14 +1020,27 @@ mod tests {
         assert_eq!(s.state, StepperState::Closing);
         assert_eq!(s.fatal_error.as_ref().unwrap().failed_frame, Some(0));
 
-        assert_eq!(s.on_console_message(true, "__CEF_BRIDGE_ERROR__:1:late error").1, StepperAction::None);
+        assert_eq!(
+            s.on_console_message(true, "__CEF_BRIDGE_ERROR__:1:late error")
+                .1,
+            StepperAction::None
+        );
         assert_eq!(s.on_load_error("late load err"), StepperAction::None);
         assert_eq!(s.on_paint(4, 4, &[0u8; 64]), StepperAction::None);
         assert_eq!(s.tick(), StepperAction::None);
         assert_eq!(s.state, StepperState::Closing);
 
-        assert_eq!(parse_bridge_error_payload("42:RangeError: bad"), (Some(42), "RangeError: bad".into()));
-        assert_eq!(parse_bridge_error_payload("init:missing module"), (None, "missing module".into()));
-        assert_eq!(parse_bridge_error_payload("Uncaught Error: boom"), (None, "Uncaught Error: boom".into()));
+        assert_eq!(
+            parse_bridge_error_payload("42:RangeError: bad"),
+            (Some(42), "RangeError: bad".into())
+        );
+        assert_eq!(
+            parse_bridge_error_payload("init:missing module"),
+            (None, "missing module".into())
+        );
+        assert_eq!(
+            parse_bridge_error_payload("Uncaught Error: boom"),
+            (None, "Uncaught Error: boom".into())
+        );
     }
 }

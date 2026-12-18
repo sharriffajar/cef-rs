@@ -38,12 +38,16 @@ impl CefRendererMcpServer {
         }
     }
 
-    #[tool(description = "Verify CEF, cef-rs-worker, shared libraries, FFmpeg, libx264, and available rendering backends.")]
+    #[tool(
+        description = "Verify CEF, cef-rs-worker, shared libraries, FFmpeg, libx264, and available rendering backends."
+    )]
     async fn doctor(&self, Parameters(params): Parameters<DoctorParams>) -> CallToolResult {
         handle_doctor(&self.job_manager, params).await
     }
 
-    #[tool(description = "Deterministically render 1 to 64 PNG preview frames from a Three.js, WebGL, or Remotion scene.")]
+    #[tool(
+        description = "Deterministically render 1 to 64 PNG preview frames from a Three.js, WebGL, or Remotion scene."
+    )]
     async fn render_frame(
         &self,
         Parameters(params): Parameters<RenderFrameParams>,
@@ -51,7 +55,9 @@ impl CefRendererMcpServer {
         handle_render_frame(&self.job_manager, params).await
     }
 
-    #[tool(description = "Start an asynchronous parallel multi-worker MP4 render job and return a job handle immediately.")]
+    #[tool(
+        description = "Start an asynchronous parallel multi-worker MP4 render job and return a job handle immediately."
+    )]
     async fn start_render_job(
         &self,
         Parameters(params): Parameters<StartRenderJobParams>,
@@ -59,7 +65,9 @@ impl CefRendererMcpServer {
         handle_start_render_job(&self.job_manager, params).await
     }
 
-    #[tool(description = "Poll the current status, progress, FPS, ETA, and any structured error for an asynchronous render job.")]
+    #[tool(
+        description = "Poll the current status, progress, FPS, ETA, and any structured error for an asynchronous render job."
+    )]
     async fn get_render_status(
         &self,
         Parameters(params): Parameters<JobIdParams>,
@@ -67,7 +75,9 @@ impl CefRendererMcpServer {
         handle_get_render_status(&self.job_manager, params).await
     }
 
-    #[tool(description = "Cancel an active render job and terminate its worker process groups cleanly (idempotent on terminal jobs).")]
+    #[tool(
+        description = "Cancel an active render job and terminate its worker process groups cleanly (idempotent on terminal jobs)."
+    )]
     async fn cancel_render_job(
         &self,
         Parameters(params): Parameters<JobIdParams>,
@@ -75,7 +85,9 @@ impl CefRendererMcpServer {
         handle_cancel_render_job(&self.job_manager, params).await
     }
 
-    #[tool(description = "List all active render jobs and up to the last 50 terminal jobs retained in session memory.")]
+    #[tool(
+        description = "List all active render jobs and up to the last 50 terminal jobs retained in session memory."
+    )]
     async fn list_render_jobs(&self) -> CallToolResult {
         handle_list_render_jobs(&self.job_manager).await
     }

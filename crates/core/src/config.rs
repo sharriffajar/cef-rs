@@ -128,7 +128,10 @@ pub struct EncodingConfig {
 
 impl Default for EncodingConfig {
     fn default() -> Self {
-        Self { crf: 18, preset: EncoderPreset::Fast }
+        Self {
+            crf: 18,
+            preset: EncoderPreset::Fast,
+        }
     }
 }
 
@@ -180,10 +183,19 @@ pub fn expand_preview_paths(output_path: &Path, frames: &[u32]) -> Vec<PathBuf> 
         .is_some_and(|e| e.eq_ignore_ascii_case("png"));
     if is_png {
         let parent = output_path.parent().unwrap_or_else(|| Path::new(""));
-        let stem = output_path.file_stem().and_then(|s| s.to_str()).unwrap_or("frame");
-        frames.iter().map(|f| parent.join(format!("{stem}_{f:06}.png"))).collect()
+        let stem = output_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("frame");
+        frames
+            .iter()
+            .map(|f| parent.join(format!("{stem}_{f:06}.png")))
+            .collect()
     } else {
-        frames.iter().map(|f| output_path.join(format!("frame_{f:06}.png"))).collect()
+        frames
+            .iter()
+            .map(|f| output_path.join(format!("frame_{f:06}.png")))
+            .collect()
     }
 }
 
@@ -194,7 +206,7 @@ fn validate_common(width: u32, height: u32, fps: u32, frame_timeout_ms: u64) -> 
             "Pass even dimensions between 16 and 7680 (for example, 1920x1080).",
         ));
     }
-    if width % 2 != 0 || height % 2 != 0 {
+    if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         return Err(invalid_arg(
             format!("Dimensions {width}x{height} must be even for yuv420p compatibility."),
             "Adjust --width and --height so both values are divisible by 2.",
@@ -220,7 +232,10 @@ impl PreviewJob {
         validate_common(self.width, self.height, self.fps, self.frame_timeout_ms)?;
         if self.frames.is_empty() || self.frames.len() > 64 {
             return Err(invalid_arg(
-                format!("Preview frames count {} is invalid; must contain 1..=64 frame indices.", self.frames.len()),
+                format!(
+                    "Preview frames count {} is invalid; must contain 1..=64 frame indices.",
+                    self.frames.len()
+                ),
                 "Provide between 1 and 64 --frame indices.",
             ));
         }
@@ -247,7 +262,10 @@ impl PreviewJob {
             let resolved = policy.validate_output_path(&path)?;
             if !seen.insert(resolved.clone()) {
                 return Err(invalid_arg(
-                    format!("Duplicate preview output path '{}' (duplicate frame indices).", resolved.display()),
+                    format!(
+                        "Duplicate preview output path '{}' (duplicate frame indices).",
+                        resolved.display()
+                    ),
                     "Pass unique --frame indices so preview files do not overwrite each other.",
                 ));
             }
@@ -268,7 +286,10 @@ impl RenderJob {
         validate_common(self.width, self.height, self.fps, self.frame_timeout_ms)?;
         if !(1..=1_000_000).contains(&self.total_frames) {
             return Err(invalid_arg(
-                format!("Invalid total_frames {}; must be within 1..=1000000.", self.total_frames),
+                format!(
+                    "Invalid total_frames {}; must be within 1..=1000000.",
+                    self.total_frames
+                ),
                 "Pass --total-frames between 1 and 1000000.",
             ));
         }
