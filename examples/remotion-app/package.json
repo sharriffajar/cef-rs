@@ -1,0 +1,17 @@
+{
+  "name": "cef-rs-remotion-example",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/main.tsx --bundle --format=esm --jsx=automatic --outfile=dist/bundle.js"
+  },
+  "dependencies": {
+    "@remotion/player": "^4.0.240",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "remotion": "^4.0.240"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

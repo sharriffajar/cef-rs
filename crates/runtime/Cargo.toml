@@ -1,0 +1,16 @@
+[package]
+name = "cef-rs-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Pure-Rust environment doctor, worker process supervisor, IPC reader, and parallel chunk orchestrator (zero libcef linkage)."
+
+[dependencies]
+cef-rs-core = { workspace = true }
+cef-rs-encoder = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }

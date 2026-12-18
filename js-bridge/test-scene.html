@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>cef-rs-renderer Offline WebGL2 Test Scene</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #0f172a;
+      }
+      canvas {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="scene"></canvas>
+    <script>
+      (function () {
+        const canvas = document.getElementById("scene");
+        const gl = canvas.getContext("webgl2", { antialias: true, alpha: false });
+        if (!gl) {
+          throw new Error("WebGL2 context could not be initialized");
+        }
+
+        const vsSource = `#version 300 es
+          in vec3 aPosition;
+          in vec3 aNormal;
+          in vec3 aColor;
+          uniform mat4 uProjection;
+          uniform mat4 uModelView;
+          out vec3 vNormal;
+          out vec3 vColor;
+          void main() {
+            vNormal = mat3(uModelView) * aNormal;
+            vColor = aColor;
+            gl_Position = uProjection * uModelView * vec4(aPosition, 1.0);
+          }
+        `;
+
+        const fsSource = `#version 300 es
+          precision highp float;
+          in vec3 vNormal;
+          in vec3 vColor;
+          out vec4 fragColor;
+          void main() {
+            vec3 n = normalize(vNormal);
+            vec3 keyLight = normalize(vec3(0.6, 0.8, 0.7));
+            vec3 fillLight = normalize(vec3(-0.7, -0.3, 0.5));
+            float diffKey = max(dot(n, keyLight), 0.0);
+            float diffFill = max(dot(n, fillLight), 0.0) * 0.32;
+            vec3 lit = vColor * (0.28 + diffKey * 0.78 + diffFill);
+            fragColor = vec4(lit, 1.0);
+          }
+        `;
+
+        function compileShader(type, source) {
+          const shader = gl.createShader(type);
+          gl.shaderSource(shader, source);
+          gl.compileShader(shader);
+          if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+            throw new Error(gl.getShaderInfoLog(shader) || "Shader compile error");
+          }
+          return shader;
+        }
+
+        const program = gl.createProgram();
+        gl.attachShader(program, compileShader(gl.VERTEX_SHADER, vsSource));
+        gl.attachShader(program, compileShader(gl.FRAGMENT_SHADER, fsSource));
+        gl.linkProgram(program);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+          throw new Error(gl.getProgramInfoLog(program) || "Program link error");
+        }
+        gl.useProgram(program);
+
+        // Cube geometry with distinct studio face colors for pixel-variance verification.
+        const faces = [
+          { n: [0, 0, 1], c: [0.15, 0.39, 0.92], v: [[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]] },
+          { n: [0, 0, -1], c: [0.06, 0.72, 0.51], v: [[1,-1,-1],[-1,-1,-1],[-1,1,-1],[1,1,-1]] },
+          { n: [0, 1, 0], c: [0.96, 0.62, 0.04], v: [[-1,1,1],[1,1,1],[1,1,-1],[-1,1,-1]] },
+          { n: [0, -1, 0], c: [0.88, 0.25, 0.25], v: [[-1,-1,-1],[1,-1,-1],[1,-1,1],[-1,-1,1]] },
+          { n: [1, 0, 0], c: [0.39, 0.45, 0.55], v: [[1,-1,1],[1,-1,-1],[1,1,-1],[1,1,1]] },
+          { n: [-1, 0, 0], c: [0.89, 0.91, 0.94], v: [[-1,-1,-1],[-1,-1,1],[-1,1,1],[-1,1,-1]] },
+        ];
+
+        const positions = [];
+        const normals = [];
+        const colors = [];
+        const indices = [];
+
+        faces.forEach((face, i) => {
+          const base = i * 4;
+          for (const vert of face.v) {
+            positions.push(vert[0], vert[1], vert[2]);
+            normals.push(face.n[0], face.n[1], face.n[2]);
+            colors.push(face.c[0], face.c[1], face.c[2]);
+          }
+          indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+        });
+
+        const vao = gl.createVertexArray();
+        gl.bindVertexArray(vao);
+
+        function bindAttr(name, data, size) {
+          const loc = gl.getAttribLocation(program, name);
+          const buf = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+          gl.enableVertexAttribArray(loc);
+          gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+        }
+
+        bindAttr("aPosition", positions, 3);
+        bindAttr("aNormal", normals, 3);
+        bindAttr("aColor", colors, 3);
+
+        const idxBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(indices), gl.STATIC_DRAW);
+
+        const uProjection = gl.getUniformLocation(program, "uProjection");
+        const uModelView = gl.getUniformLocation(program, "uModelView");
+
+        function perspective(fovRad, aspect, near, far) {
+          const f = 1.0 / Math.tan(fovRad / 2);
+          const nf = 1 / (near - far);
+          return new Float32Array([
+            f / aspect, 0, 0, 0,
+            0, f, 0, 0,
+            0, 0, (far + near) * nf, -1,
+            0, 0, 2 * far * near * nf, 0,
+          ]);
+        }
+
+        function modelView(rx, ry, tz) {
+          const cx = Math.cos(rx), sx = Math.sin(rx);
+          const cy = Math.cos(ry), sy = Math.sin(ry);
+          return new Float32Array([
+            cy, sx * sy, -cx * sy, 0,
+            0, cx, sx, 0,
+            sy, -sx * cy, cx * cy, 0,
+            0, 0, tz, 1,
+          ]);
+        }
+
+        function renderFrame(frame, fps) {
+          const params = new URLSearchParams(window.location.search);
+          if (params.get("inject_error") === "1" && frame >= 1) {
+            throw new Error("Simulated JS runtime failure on frame " + frame);
+          }
+
+          const width = Math.max(16, window.innerWidth);
+          const height = Math.max(16, window.innerHeight);
+          if (canvas.width !== width || canvas.height !== height) {
+            canvas.width = width;
+            canvas.height = height;
+          }
+
+          gl.viewport(0, 0, canvas.width, canvas.height);
+          gl.enable(gl.DEPTH_TEST);
+          gl.clearColor(0.059, 0.09, 0.165, 1.0);
+          gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+          // Hold rotation static on frames 45..=59 so automated tests can assert identical hashes on static hold frames.
+          const effectiveFrame = frame >= 45 && frame < 60 ? 45 : frame;
+          const t = effectiveFrame / Math.max(1, fps);
+          const rx = 0.45 + t * 0.9;
+          const ry = 0.65 + t * 1.45;
+
+          const proj = perspective(Math.PI / 4, canvas.width / canvas.height, 0.1, 100.0);
+          const mv = modelView(rx, ry, -5.2);
+
+          gl.uniformMatrix4fv(uProjection, false, proj);
+          gl.uniformMatrix4fv(uModelView, false, mv);
+          gl.drawElements(gl.TRIANGLES, indices.length, gl.UNSIGNED_SHORT, 0);
+        }
+
+        renderFrame(0, 30);
+
+        if (window.__RENDER_BRIDGE__) {
+          window.__RENDER_BRIDGE__.register({
+            gl,
+            onSeekFrame(frame, fps) {
+              renderFrame(frame, fps);
+            },
+          });
+        }
+      })();
+    </script>
+  </body>
+</html>

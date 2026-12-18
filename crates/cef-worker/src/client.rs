@@ -1,0 +1,282 @@
+use crate::stepper::{FrameStepper, PumpSignal, StepperAction};
+use cef::{
+    rc::Rc, wrap_client, wrap_display_handler, wrap_life_span_handler, wrap_load_handler,
+    wrap_render_handler, wrap_request_handler, wrap_resource_request_handler, Browser, CefString,
+    Client, DisplayHandler, Errorcode, Frame, ImplBrowser, ImplBrowserHost, ImplClient,
+    ImplDisplayHandler, ImplFrame, ImplLifeSpanHandler, ImplLoadHandler, ImplRenderHandler,
+    ImplRequest, ImplRequestHandler, ImplResourceRequestHandler, LifeSpanHandler, LoadHandler,
+    LogSeverity, PaintElementType, Rect, RenderHandler, Request, RequestHandler,
+    ResourceRequestHandler, ReturnValue, ScreenInfo, WrapClient, WrapDisplayHandler,
+    WrapLifeSpanHandler, WrapLoadHandler, WrapRenderHandler, WrapRequestHandler,
+    WrapResourceRequestHandler,
+};
+use cef_rs_core::SecurityPolicy;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+pub struct ShutdownCoordinator {
+    pub shutdown_requested: AtomicBool,
+    pub closed_tabs: AtomicUsize,
+    pub pump_signal: Arc<PumpSignal>,
+}
+
+impl ShutdownCoordinator {
+    pub fn new(pump_signal: Arc<PumpSignal>) -> Arc<Self> {
+        Arc::new(Self {
+            shutdown_requested: AtomicBool::new(false),
+            closed_tabs: AtomicUsize::new(0),
+            pump_signal,
+        })
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutdown_requested.store(true, Ordering::SeqCst);
+        self.pump_signal.request_shutdown();
+    }
+
+    pub fn is_shutdown_requested(&self) -> bool {
+        self.shutdown_requested.load(Ordering::SeqCst)
+    }
+
+    pub fn on_tab_closed(&self) {
+        self.closed_tabs.fetch_add(1, Ordering::SeqCst);
+        self.pump_signal.schedule_work(0);
+    }
+
+    pub fn closed_count(&self) -> usize {
+        self.closed_tabs.load(Ordering::SeqCst)
+    }
+}
+
+pub fn dispatch_action(
+    browser: Option<&mut Browser>,
+    action: StepperAction,
+    coordinator: &ShutdownCoordinator,
+) {
+    match action {
+        StepperAction::None => {}
+        StepperAction::SeekFrame { frame, fps, total_frames } => {
+            if let Some(main_frame) = browser.and_then(|b| b.main_frame()) {
+                let total = total_frames.map_or_else(|| "null".to_string(), |t| t.to_string());
+                let js = format!("window.__RENDER_BRIDGE__ && window.__RENDER_BRIDGE__.seekFrame({frame}, {fps}, {total});");
+                let code = CefString::from(js.as_str());
+                let url = CefString::from("cef-rs://seek");
+                main_frame.execute_java_script(Some(&code), Some(&url), 0);
+            }
+        }
+        StepperAction::CommitBeginFrame => {
+            if let Some(host) = browser.and_then(|b| b.host()) {
+                host.send_external_begin_frame();
+            }
+        }
+        StepperAction::TriggerPaint => {
+            if let Some(host) = browser.and_then(|b| b.host()) {
+                host.send_external_begin_frame();
+            }
+        }
+        StepperAction::FallbackInvalidate => {
+            if let Some(host) = browser.and_then(|b| b.host()) {
+                host.send_external_begin_frame();
+            }
+        }
+        StepperAction::FinishAndClose | StepperAction::AbortAll => {
+            coordinator.request_shutdown();
+        }
+    }
+}
+
+wrap_client! {
+    pub struct WorkerClient {
+        stepper: Arc<Mutex<FrameStepper>>,
+        policy: Arc<SecurityPolicy>,
+        coordinator: Arc<ShutdownCoordinator>,
+    }
+
+    impl Client {
+        fn render_handler(&self) -> Option<RenderHandler> {
+            Some(WorkerRenderHandler::new(Arc::clone(&self.stepper), Arc::clone(&self.coordinator)))
+        }
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(WorkerLifeSpanHandler::new(Arc::clone(&self.coordinator)))
+        }
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(WorkerLoadHandler::new(Arc::clone(&self.stepper), Arc::clone(&self.coordinator)))
+        }
+        fn display_handler(&self) -> Option<DisplayHandler> {
+            Some(WorkerDisplayHandler::new(Arc::clone(&self.stepper), Arc::clone(&self.coordinator)))
+        }
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(WorkerRequestHandler::new(Arc::clone(&self.policy)))
+        }
+    }
+}
+
+wrap_render_handler! {
+    pub struct WorkerRenderHandler {
+        stepper: Arc<Mutex<FrameStepper>>,
+        coordinator: Arc<ShutdownCoordinator>,
+    }
+
+    impl RenderHandler {
+        fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
+            if let Some(r) = rect {
+                let s = self.stepper.lock().unwrap();
+                *r = Rect { x: 0, y: 0, width: s.width as i32, height: s.height as i32 };
+            }
+        }
+
+        fn screen_info(&self, _browser: Option<&mut Browser>, screen_info: Option<&mut ScreenInfo>) -> i32 {
+            let Some(info) = screen_info else { return 0 };
+            let s = self.stepper.lock().unwrap();
+            let bounds = Rect { x: 0, y: 0, width: s.width as i32, height: s.height as i32 };
+            info.device_scale_factor = 1.0;
+            info.rect = bounds.clone();
+            info.available_rect = bounds;
+            1
+        }
+
+        fn on_paint(
+            &self,
+            browser: Option<&mut Browser>,
+            type_: PaintElementType,
+            _dirty_rects: Option<&[Rect]>,
+            buffer: *const u8,
+            width: i32,
+            height: i32,
+        ) {
+            if type_ != PaintElementType::VIEW || buffer.is_null() || width <= 0 || height <= 0 {
+                return;
+            }
+            let slice = unsafe { std::slice::from_raw_parts(buffer, (width as usize) * (height as usize) * 4) };
+            let action = self.stepper.lock().unwrap().on_paint(width as u32, height as u32, slice);
+            dispatch_action(browser, action, &self.coordinator);
+        }
+    }
+}
+
+wrap_life_span_handler! {
+    pub struct WorkerLifeSpanHandler {
+        coordinator: Arc<ShutdownCoordinator>,
+    }
+
+    impl LifeSpanHandler {
+        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            self.coordinator.on_tab_closed();
+        }
+    }
+}
+
+wrap_load_handler! {
+    pub struct WorkerLoadHandler {
+        stepper: Arc<Mutex<FrameStepper>>,
+        coordinator: Arc<ShutdownCoordinator>,
+    }
+
+    impl LoadHandler {
+        fn on_load_end(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _status: i32) {
+            if frame.is_some_and(|f| f.is_main() != 0) {
+                let action = self.stepper.lock().unwrap().on_load_end();
+                dispatch_action(browser, action, &self.coordinator);
+            }
+        }
+
+        fn on_load_error(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            error_code: Errorcode,
+            error_text: Option<&CefString>,
+            _failed_url: Option<&CefString>,
+        ) {
+            if frame.is_some_and(|f| f.is_main() != 0) && error_code != Errorcode::ABORTED {
+                let text = error_text.map_or_else(|| format!("{error_code:?}"), |s| s.to_string());
+                let action = self.stepper.lock().unwrap().on_load_error(&text);
+                dispatch_action(browser, action, &self.coordinator);
+            }
+        }
+    }
+}
+
+wrap_display_handler! {
+    pub struct WorkerDisplayHandler {
+        stepper: Arc<Mutex<FrameStepper>>,
+        coordinator: Arc<ShutdownCoordinator>,
+    }
+
+    impl DisplayHandler {
+        fn on_console_message(
+            &self,
+            browser: Option<&mut Browser>,
+            level: LogSeverity,
+            message: Option<&CefString>,
+            _source: Option<&CefString>,
+            _line: i32,
+        ) -> i32 {
+            let text = message.map(|m| m.to_string()).unwrap_or_default();
+            let is_error = matches!(level, LogSeverity::ERROR | LogSeverity::FATAL);
+            let (intercepted, action) = self.stepper.lock().unwrap().on_console_message(is_error, &text);
+            dispatch_action(browser, action, &self.coordinator);
+            i32::from(intercepted)
+        }
+    }
+}
+
+wrap_request_handler! {
+    pub struct WorkerRequestHandler {
+        policy: Arc<SecurityPolicy>,
+    }
+
+    impl RequestHandler {
+        fn on_before_browse(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _user_gesture: i32,
+            _is_redirect: i32,
+        ) -> i32 {
+            if let Some(req) = request {
+                if self.policy.validate_url(&CefString::from(&req.url()).to_string()).is_err() {
+                    return 1;
+                }
+            }
+            0
+        }
+
+        fn resource_request_handler(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _request: Option<&mut Request>,
+            _is_navigation: i32,
+            _is_download: i32,
+            _request_initiator: Option<&CefString>,
+            _disable_default_handling: Option<&mut i32>,
+        ) -> Option<ResourceRequestHandler> {
+            Some(WorkerResourceRequestHandler::new(Arc::clone(&self.policy)))
+        }
+    }
+}
+
+wrap_resource_request_handler! {
+    pub struct WorkerResourceRequestHandler {
+        policy: Arc<SecurityPolicy>,
+    }
+
+    impl ResourceRequestHandler {
+        fn on_before_resource_load(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _callback: Option<&mut cef::Callback>,
+        ) -> ReturnValue {
+            if let Some(req) = request {
+                if self.policy.validate_url(&CefString::from(&req.url()).to_string()).is_err() {
+                    return ReturnValue::CANCEL;
+                }
+            }
+            ReturnValue::CONTINUE
+        }
+    }
+}
