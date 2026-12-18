@@ -28,6 +28,9 @@ use std::time::{Duration, Instant};
 use stepper::{BackgroundEncoder, FrameStepper, ProgressWriter, PumpSignal};
 
 const TEARDOWN_FALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound for one wait on a CEF-scheduled message pump deadline. `PumpSignal::schedule_work`
+/// already clamps CEF delays to 4ms; this guard keeps the pump responsive if that ever changes.
+const PUMP_SCHEDULED_MAX_WAIT: Duration = Duration::from_millis(4);
 
 fn fail_and_exit(progress: &Arc<Mutex<ProgressWriter>>, err: StructuredError) -> ! {
     let code = err.exit_code as i32;
@@ -379,6 +382,7 @@ fn main() {
     }
 
     // Event-driven low-latency multi-tab TID_UI message pump loop.
+    let mut any_active = false;
     while coordinator.closed_count() < expected_closes {
         if let Some(started) = shutdown_started_at {
             if started.elapsed() >= TEARDOWN_FALLBACK_TIMEOUT {
@@ -386,9 +390,6 @@ fn main() {
             }
         }
 
-        let any_active = steppers
-            .values()
-            .any(|s| s.lock().unwrap().is_active_frame());
         let max_sleep = if any_active || close_initiated {
             Duration::from_millis(1)
         } else {
@@ -399,13 +400,23 @@ fn main() {
             let mut guard = pump_signal.state.lock().unwrap();
             if !guard.shutdown_requested && cmd_queue.lock().unwrap().is_empty() {
                 let now = Instant::now();
-                let next_wake = guard.next_work_at.unwrap_or(now + max_sleep);
-                if next_wake > now {
-                    let wait_for = next_wake.saturating_duration_since(now).min(max_sleep);
+                let wait_for = match guard.next_work_at {
+                    // Honor the CEF-scheduled deadline (bounded by schedule_work's clamp) so the
+                    // pump does not poll every fallback tick while a later deadline is pending.
+                    Some(next_wake) => next_wake
+                        .saturating_duration_since(now)
+                        .min(PUMP_SCHEDULED_MAX_WAIT),
+                    None => max_sleep,
+                };
+                if wait_for > Duration::ZERO {
                     let (g, _) = pump_signal.condvar.wait_timeout(guard, wait_for).unwrap();
                     guard = g;
                 }
-                guard.next_work_at = None;
+                // Only consume the deadline once it is actually due; a spurious wakeup or an
+                // early notification must not discard a still-pending scheduled wake.
+                if guard.next_work_at.is_some_and(|t| t <= Instant::now()) {
+                    guard.next_work_at = None;
+                }
             }
         }
 
@@ -434,10 +445,19 @@ fn main() {
             }
         }
 
-        // Tick all tabs for periodic retries and per-state timeouts.
+        // Tick all tabs for periodic retries and per-state timeouts, tracking active state
+        // for the next wait budget without a second pass over the steppers.
+        any_active = false;
         if !close_initiated {
             for (&tab_id, stepper) in &steppers {
-                let action = stepper.lock().unwrap().tick();
+                let (action, active) = {
+                    let mut guard = stepper.lock().unwrap();
+                    let action = guard.tick();
+                    (action, guard.is_active_frame())
+                };
+                if active {
+                    any_active = true;
+                }
                 dispatch_action(browsers.get_mut(&tab_id), action, &coordinator);
             }
         }
@@ -449,15 +469,20 @@ fn main() {
             for stepper in steppers.values() {
                 let mut guard = stepper.lock().unwrap();
                 guard.mark_closing();
-                if args.mode == WorkerMode::Preview {
-                    let _ = guard.finalize_preview_encoder();
-                }
             }
             for browser in browsers.values_mut() {
                 if let Some(host) = browser.host() {
                     host.close_browser(1);
                 }
             }
+        }
+    }
+
+    // Finish preview writes after the browser teardown loop so the background PNG writer
+    // overlaps CEF close work. `finish()` still drains every completed write before `Completed`.
+    if args.mode == WorkerMode::Preview && close_initiated {
+        for stepper in steppers.values() {
+            let _ = stepper.lock().unwrap().finalize_preview_encoder();
         }
     }
 

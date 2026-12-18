@@ -10,10 +10,30 @@ fn invalid_arg(message: impl Into<String>, hint: impl Into<String>) -> Structure
     StructuredError::new(ErrorCode::InvalidArguments, message, hint, false)
 }
 
+/// CPU SwiftShader rasterization is bounded by the host CPU; additional tabs contend for the
+/// same cores and add shared-memory/copy overhead instead of increasing throughput.
+const CPU_SWIFTSHADER_MIN_WORKERS: usize = 1;
+const CPU_SWIFTSHADER_MAX_AUTO_WORKERS: usize = 2;
+
+/// Default worker count for the default backend (`cpu-swiftshader`).
 pub fn default_workers() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).max(1))
-        .unwrap_or(1)
+    default_workers_for_backend(RenderBackend::CpuSwiftShader)
+}
+
+/// Backend-aware default worker count: CPU SwiftShader defaults to one worker (at most two on
+/// very high-core hosts), while GPU backends keep the historical half-core heuristic.
+pub fn default_workers_for_backend(backend: RenderBackend) -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if backend.is_gpu() {
+        (cores / 2).max(1)
+    } else {
+        (cores / 8).clamp(
+            CPU_SWIFTSHADER_MIN_WORKERS,
+            CPU_SWIFTSHADER_MAX_AUTO_WORKERS,
+        )
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,5 +337,28 @@ impl RenderJob {
             ));
         }
         Ok(resolved)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_workers_is_backend_aware() {
+        assert_eq!(
+            default_workers(),
+            default_workers_for_backend(RenderBackend::CpuSwiftShader)
+        );
+        let cpu = default_workers_for_backend(RenderBackend::CpuSwiftShader);
+        assert!((CPU_SWIFTSHADER_MIN_WORKERS..=CPU_SWIFTSHADER_MAX_AUTO_WORKERS).contains(&cpu));
+        for backend in [
+            RenderBackend::GpuVulkan,
+            RenderBackend::GpuEgl,
+            RenderBackend::GpuD3d11,
+            RenderBackend::GpuMetal,
+        ] {
+            assert!(default_workers_for_backend(backend) >= 1);
+        }
     }
 }

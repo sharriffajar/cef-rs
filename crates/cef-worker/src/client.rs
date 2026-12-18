@@ -61,8 +61,14 @@ pub fn dispatch_action(
             total_frames,
         } => {
             if let Some(main_frame) = browser.and_then(|b| b.main_frame()) {
-                let total = total_frames.map_or_else(|| "null".to_string(), |t| t.to_string());
-                let js = format!("window.__RENDER_BRIDGE__ && window.__RENDER_BRIDGE__.seekFrame({frame}, {fps}, {total});");
+                let js = match total_frames {
+                    Some(total) => format!(
+                        "window.__RENDER_BRIDGE__ && window.__RENDER_BRIDGE__.seekFrame({frame}, {fps}, {total});"
+                    ),
+                    None => format!(
+                        "window.__RENDER_BRIDGE__ && window.__RENDER_BRIDGE__.seekFrame({frame}, {fps}, null);"
+                    ),
+                };
                 let code = CefString::from(js.as_str());
                 let url = CefString::from("cef-rs://seek");
                 main_frame.execute_java_script(Some(&code), Some(&url), 0);

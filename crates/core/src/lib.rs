@@ -9,8 +9,8 @@ pub mod sink;
 
 pub use chunker::FrameDispatcher;
 pub use config::{
-    default_workers, expand_preview_paths, EncoderPreset, EncodingConfig, PreviewJob,
-    RenderBackend, RenderJob,
+    default_workers, default_workers_for_backend, expand_preview_paths, EncoderPreset,
+    EncodingConfig, PreviewJob, RenderBackend, RenderJob,
 };
 pub use error::{ErrorCode, JsConsoleBuffer, RenderResult, StructuredError};
 pub use ipc::{

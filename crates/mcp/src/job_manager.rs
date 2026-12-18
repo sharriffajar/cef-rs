@@ -167,14 +167,19 @@ impl JobManager {
         let progress_id = job_id.clone();
         let _progress_task = tokio::spawn(async move {
             while progress_rx.changed().await.is_ok() {
-                let event = progress_rx.borrow_and_update().clone();
-                if let Some(ev) = event {
+                let snapshot = {
+                    let event = progress_rx.borrow_and_update();
+                    event
+                        .as_ref()
+                        .map(|ev| (ev.completed_frames, ev.fps, ev.eta_sec))
+                };
+                if let Some((completed_frames, fps, eta_sec)) = snapshot {
                     let mut g = progress_inner.lock().await;
                     if let Some(tracked) = g.jobs.get_mut(&progress_id) {
                         if tracked.status.status == JobState::Running {
-                            tracked.status.completed_frames = ev.completed_frames;
-                            tracked.status.fps = ev.fps;
-                            tracked.status.eta_sec = ev.eta_sec;
+                            tracked.status.completed_frames = completed_frames;
+                            tracked.status.fps = fps;
+                            tracked.status.eta_sec = eta_sec;
                         }
                     }
                 }
@@ -225,7 +230,11 @@ impl JobManager {
         });
 
         if let Some(tracked) = self.inner.lock().await.jobs.get_mut(&job_id) {
-            tracked.handle = Some(handle);
+            // The job may have completed before the handle was registered; in that case
+            // the terminal status is already final and the finished handle can be dropped.
+            if !tracked.status.status.is_terminal() {
+                tracked.handle = Some(handle);
+            }
         }
         Ok(initial_status)
     }

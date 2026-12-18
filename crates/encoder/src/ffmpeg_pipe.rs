@@ -9,6 +9,9 @@ use std::sync::OnceLock;
 use std::thread::JoinHandle;
 
 const STDERR_RING_LIMIT_BYTES: usize = 16 * 1024;
+/// Small stdin buffer: full BGRA frames are larger than this, so `BufWriter` bypasses the
+/// buffer and writes them straight to the pipe instead of copying each frame twice.
+const STDIN_BUF_CAP_BYTES: usize = 64 * 1024;
 static NVENC_USABLE: OnceLock<bool> = OnceLock::new();
 
 fn enc_err(
@@ -117,6 +120,7 @@ impl FfmpegPipe {
         cmd.args([
             "-y",
             "-nostats",
+            "-hide_banner",
             "-loglevel",
             "warning",
             "-filter_threads",
@@ -231,8 +235,6 @@ impl FfmpegPipe {
         })?;
         let stderr = child.stderr.take();
         let stderr_thread = std::thread::spawn(move || drain_bounded_stderr(stderr));
-        let buf_cap =
-            ((cfg.width as usize) * (cfg.height as usize) * 4).clamp(64 * 1024, 8 * 1024 * 1024);
 
         Ok(Self {
             width: cfg.width,
@@ -240,7 +242,7 @@ impl FfmpegPipe {
             output_path: cfg.output_path.to_path_buf(),
             tmp_output_path,
             child,
-            stdin: Some(BufWriter::with_capacity(buf_cap, stdin)),
+            stdin: Some(BufWriter::with_capacity(STDIN_BUF_CAP_BYTES, stdin)),
             stderr_thread: Some(stderr_thread),
         })
     }
@@ -377,21 +379,55 @@ impl FrameSink for FfmpegPipe {
 }
 
 fn drain_bounded_stderr(stderr: Option<std::process::ChildStderr>) -> String {
-    let Some(mut reader) = stderr else {
+    let Some(reader) = stderr else {
         return String::new();
     };
+    drain_bounded_reader(reader)
+}
+
+fn drain_bounded_reader<R: Read>(mut reader: R) -> String {
     let mut ring = VecDeque::with_capacity(STDERR_RING_LIMIT_BYTES);
     let mut buf = [0u8; 4096];
     while let Ok(n) = reader.read(&mut buf) {
         if n == 0 {
             break;
         }
-        for &b in &buf[..n] {
-            if ring.len() >= STDERR_RING_LIMIT_BYTES {
+        let chunk = &buf[..n];
+        if chunk.len() >= STDERR_RING_LIMIT_BYTES {
+            ring.clear();
+            ring.extend(&chunk[chunk.len() - STDERR_RING_LIMIT_BYTES..]);
+        } else {
+            let drop_count = (ring.len() + chunk.len()).saturating_sub(STDERR_RING_LIMIT_BYTES);
+            for _ in 0..drop_count {
                 ring.pop_front();
             }
-            ring.push_back(b);
+            ring.extend(chunk);
         }
     }
-    String::from_utf8_lossy(&ring.into_iter().collect::<Vec<u8>>()).into_owned()
+    let ring = ring.make_contiguous();
+    String::from_utf8_lossy(ring).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn proof_bounded_stderr_ring_keeps_exact_tail_and_is_utf8_safe() {
+        let data: Vec<u8> = (0..(STDERR_RING_LIMIT_BYTES * 3 + 17))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let expected =
+            String::from_utf8_lossy(&data[data.len() - STDERR_RING_LIMIT_BYTES..]).into_owned();
+        assert_eq!(drain_bounded_reader(Cursor::new(data)), expected);
+
+        // A ring cut that splits a multi-byte UTF-8 sequence must still be lossy-UTF-8 safe
+        // and match exactly the last `STDERR_RING_LIMIT_BYTES` bytes of the stream.
+        let mut utf8 = vec![0xE2, 0x82, 0xAC]; // "€" repeated, cut mid-sequence at the ring edge
+        utf8.resize(STDERR_RING_LIMIT_BYTES + 1, 0x61);
+        let expected = String::from_utf8_lossy(&utf8[1..]).into_owned();
+        assert_eq!(drain_bounded_reader(Cursor::new(utf8)), expected);
+        assert!(drain_bounded_reader(Cursor::new(vec![b'x'; 10])).len() == 10);
+    }
 }

@@ -77,20 +77,23 @@ impl PumpSignal {
 
 pub struct ProgressWriter {
     file: Option<File>,
+    line_buf: Vec<u8>,
 }
 
 impl ProgressWriter {
     pub fn from_raw_fd(fd: Option<i32>) -> Self {
         Self {
             file: fd.map(|raw| unsafe { File::from_raw_fd(raw) }),
+            line_buf: Vec::with_capacity(256),
         }
     }
 
     pub fn send(&mut self, msg: &WorkerMessage) {
         if let Some(file) = &mut self.file {
-            if let Ok(mut line) = serde_json::to_string(msg) {
-                line.push('\n');
-                let _ = file.write_all(line.as_bytes());
+            self.line_buf.clear();
+            if serde_json::to_writer(&mut self.line_buf, msg).is_ok() {
+                self.line_buf.push(b'\n');
+                let _ = file.write_all(&self.line_buf);
                 let _ = file.flush();
             }
         }
@@ -358,11 +361,10 @@ impl FrameStepper {
     }
 
     fn drain_preview_completions(&mut self) {
-        let completed = self
-            .encoder
-            .as_ref()
-            .map(BackgroundEncoder::take_completed)
-            .unwrap_or_default();
+        let Some(encoder) = self.encoder.as_ref() else {
+            return;
+        };
+        let completed = encoder.take_completed();
         self.emit_preview_written(completed);
     }
 
@@ -642,7 +644,8 @@ impl FrameStepper {
             );
         }
         // Check per-state frame timeout BEFORE retrying or dispatching a buffered frame.
-        if self.state_entered_at.elapsed() >= self.frame_timeout {
+        let now = Instant::now();
+        if now.saturating_duration_since(self.state_entered_at) >= self.frame_timeout {
             let ms = self.frame_timeout.as_millis();
             let err = match self.state {
                 StepperState::Loading if !self.load_ended => StructuredError::new(
@@ -697,15 +700,15 @@ impl FrameStepper {
             REPEAT_RETRY_INTERVAL
         };
 
-        if self.last_retry_at.elapsed() >= retry_delay {
+        if now.saturating_duration_since(self.last_retry_at) >= retry_delay {
             match self.state {
                 StepperState::Seeking { .. } => {
-                    self.last_retry_at = Instant::now();
+                    self.last_retry_at = now;
                     self.retry_count += 1;
                     return StepperAction::CommitBeginFrame;
                 }
                 StepperState::AwaitingPaint { .. } => {
-                    self.last_retry_at = Instant::now();
+                    self.last_retry_at = now;
                     self.retry_count += 1;
                     return StepperAction::FallbackInvalidate;
                 }
