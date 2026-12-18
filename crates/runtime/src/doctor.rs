@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoctorReport {
@@ -65,32 +66,22 @@ pub fn run_doctor(explicit_cef_dir: Option<&Path>) -> (DoctorReport, Option<Stru
     let cpu_cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let (ffmpeg_version, has_libx264, has_nvenc) = probe_ffmpeg();
     let cef_worker_path = locate_worker_binary();
     let cef_dir = resolve_cef_dir(explicit_cef_dir);
 
-    let mut missing_set = BTreeSet::new();
-    let mut cef_version = None;
-    if let (Some(worker), Some(dir)) = (&cef_worker_path, &cef_dir) {
-        let libcef = dir.join("libcef.so");
-        missing_set.extend(probe_ldd(worker, dir));
-        if libcef.is_file() {
-            missing_set.extend(probe_ldd(&libcef, dir));
-        }
-        if missing_set.is_empty() && libcef.is_file() {
-            cef_version = probe_worker_cef_version(worker, dir);
-        }
-    }
-
-    let missing_shared_libs: Vec<String> = missing_set.into_iter().collect();
-    let mut backends = vec!["cpu-swiftshader".to_string()];
-    if Path::new("/dev/dri/renderD128").exists()
-        || count_nvidia_gpus() > 0
-        || Path::new("/dev/nvidiactl").exists()
-    {
-        backends.push("gpu-vulkan".to_string());
-        backends.push("gpu-egl".to_string());
-    }
+    let ((ffmpeg_version, has_libx264, has_nvenc), (missing_shared_libs, cef_version), backends) =
+        thread::scope(|scope| {
+            let ffmpeg = scope.spawn(probe_ffmpeg);
+            let cef = scope.spawn(|| probe_cef(cef_worker_path.as_deref(), cef_dir.as_deref()));
+            let backends = scope.spawn(detect_backends);
+            (
+                ffmpeg.join().unwrap_or((None, false, false)),
+                cef.join().unwrap_or((Vec::new(), None)),
+                backends
+                    .join()
+                    .unwrap_or_else(|_| vec!["cpu-swiftshader".to_string()]),
+            )
+        });
 
     let report = DoctorReport {
         cef_version: cef_version.clone(),
@@ -140,32 +131,85 @@ pub fn run_doctor(explicit_cef_dir: Option<&Path>) -> (DoctorReport, Option<Stru
 }
 
 fn probe_ffmpeg() -> (Option<String>, bool, bool) {
-    let version = Command::new("ffmpeg")
-        .arg("-version")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .next()
-                .map(|l| l.trim().to_string())
+    let (version, encoders) = thread::scope(|scope| {
+        let version = scope.spawn(|| {
+            Command::new("ffmpeg")
+                .arg("-version")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .next()
+                        .map(|l| l.trim().to_string())
+                })
         });
+        let encoders = scope.spawn(|| {
+            Command::new("ffmpeg")
+                .args(["-hide_banner", "-encoders"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default()
+        });
+        (
+            version.join().unwrap_or(None),
+            encoders.join().unwrap_or_default(),
+        )
+    });
     if version.is_none() {
         return (None, false, false);
     }
-    let encoders = Command::new("ffmpeg")
-        .args(["-hide_banner", "-encoders"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
     (
         version,
         encoders.contains("libx264"),
         encoders.contains("h264_nvenc"),
     )
+}
+
+/// Probes worker/CEF readiness. A successful `--mode probe` already proves the dynamic loader
+/// resolved `libcef.so` and its transitive dependencies, so `ldd` is only needed on failure.
+fn probe_cef(worker: Option<&Path>, cef_dir: Option<&Path>) -> (Vec<String>, Option<String>) {
+    let (Some(worker), Some(dir)) = (worker, cef_dir) else {
+        return (Vec::new(), None);
+    };
+    let libcef = dir.join("libcef.so");
+    let libcef_present = libcef.is_file();
+    if libcef_present {
+        if let Some(version) = probe_worker_cef_version(worker, dir) {
+            return (Vec::new(), Some(version));
+        }
+    }
+    let mut missing_set = BTreeSet::new();
+    if libcef_present {
+        let (worker_missing, libcef_missing) = thread::scope(|scope| {
+            let worker = scope.spawn(|| probe_ldd(worker, dir));
+            let libcef = scope.spawn(|| probe_ldd(&libcef, dir));
+            (
+                worker.join().unwrap_or_default(),
+                libcef.join().unwrap_or_default(),
+            )
+        });
+        missing_set.extend(worker_missing);
+        missing_set.extend(libcef_missing);
+    } else {
+        missing_set.extend(probe_ldd(worker, dir));
+    }
+    (missing_set.into_iter().collect(), None)
+}
+
+fn detect_backends() -> Vec<String> {
+    let mut backends = vec!["cpu-swiftshader".to_string()];
+    if Path::new("/dev/dri/renderD128").exists()
+        || count_nvidia_gpus() > 0
+        || Path::new("/dev/nvidiactl").exists()
+    {
+        backends.push("gpu-vulkan".to_string());
+        backends.push("gpu-egl".to_string());
+    }
+    backends
 }
 
 fn probe_ldd(target: &Path, cef_dir: &Path) -> Vec<String> {

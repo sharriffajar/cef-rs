@@ -129,6 +129,7 @@ pub struct WorkerProcess {
     pgid: i32,
     reader: Option<BufReader<File>>,
     cmd_writer: Option<File>,
+    cmd_buffer: Vec<u8>,
     _cache_dir: TempDir,
     reaped: bool,
 }
@@ -145,15 +146,17 @@ impl WorkerProcess {
     }
 
     pub fn send_command(&mut self, cmd: &WorkerCommand) -> RenderResult<()> {
-        let writer = self.cmd_writer.as_mut().ok_or_else(|| {
-            StructuredError::new(
+        let Some(writer) = self.cmd_writer.as_mut() else {
+            return Err(StructuredError::new(
                 ErrorCode::InternalError,
                 "Worker command pipe is not open.",
                 "Retry the render.",
                 true,
-            )
-        })?;
-        let mut line = serde_json::to_string(cmd).map_err(|err| {
+            ));
+        };
+        let buffer = &mut self.cmd_buffer;
+        buffer.clear();
+        serde_json::to_writer(&mut *buffer, cmd).map_err(|err| {
             StructuredError::new(
                 ErrorCode::InternalError,
                 format!("Failed serializing WorkerCommand: {err}"),
@@ -161,8 +164,8 @@ impl WorkerProcess {
                 false,
             )
         })?;
-        line.push('\n');
-        writer.write_all(line.as_bytes()).map_err(|err| {
+        buffer.push(b'\n');
+        writer.write_all(buffer).map_err(|err| {
             StructuredError::new(
                 ErrorCode::InternalError,
                 format!("Failed writing command to worker cmd-fd: {err}"),
@@ -236,12 +239,14 @@ impl WorkerProcess {
             return Ok(None);
         }
         let deadline = Instant::now() + timeout;
+        let mut poll_interval = Duration::from_millis(1);
         while Instant::now() < deadline {
             if let Some(status) = self.child.try_wait()? {
                 self.reaped = true;
                 return Ok(Some(status));
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(poll_interval);
+            poll_interval = (poll_interval * 2).min(Duration::from_millis(20));
         }
         self.terminate_and_reap();
         Ok(None)
@@ -487,6 +492,7 @@ pub fn spawn_worker(spec: &WorkerSpawnSpec) -> RenderResult<WorkerProcess> {
         pgid,
         reader,
         cmd_writer,
+        cmd_buffer: Vec::with_capacity(64),
         _cache_dir: cache_dir,
         reaped: false,
     })

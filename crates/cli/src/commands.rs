@@ -10,6 +10,9 @@ use cef_rs_runtime::{
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::json;
+use std::cell::RefCell;
+use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -141,13 +144,70 @@ pub enum Commands {
     },
 }
 
-fn emit_ok<T: Serialize>(as_json: bool, data: &T, summary: &str) -> u8 {
+fn emit_ok<T: Serialize>(as_json: bool, data: &T, summary: impl FnOnce() -> String) -> u8 {
     if as_json {
         println!("{}", json!({ "ok": true, "data": data }));
     } else {
-        println!("{summary}");
+        println!("{}", summary());
     }
     0
+}
+
+thread_local! {
+    static PROGRESS_JSON_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static PROGRESS_TEXT_BUF: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+fn format_progress_json(ev: &ProgressEvent, out: &mut Vec<u8>) -> bool {
+    out.clear();
+    if serde_json::to_writer(&mut *out, ev).is_ok() {
+        out.push(b'\n');
+        true
+    } else {
+        false
+    }
+}
+
+fn format_progress_text(ev: &ProgressEvent, out: &mut String) {
+    out.clear();
+    let _ = write!(
+        out,
+        "[{:?}] {}/{} frames | workers={} | ",
+        ev.event, ev.completed_frames, ev.total_frames, ev.active_workers
+    );
+    match ev.fps {
+        Some(f) => {
+            let _ = write!(out, "{f:.1} fps");
+        }
+        None => out.push_str("-- fps"),
+    }
+    out.push_str(" | ");
+    match ev.eta_sec {
+        Some(e) => {
+            let _ = write!(out, "ETA {e:.1}s");
+        }
+        None => out.push_str("ETA --"),
+    }
+    out.push('\n');
+}
+
+fn write_progress_json(ev: ProgressEvent) {
+    PROGRESS_JSON_BUF.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        if format_progress_json(&ev, &mut buf) {
+            let stderr = std::io::stderr();
+            let _ = stderr.lock().write_all(&buf);
+        }
+    });
+}
+
+fn write_progress_text(ev: ProgressEvent) {
+    PROGRESS_TEXT_BUF.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        format_progress_text(&ev, &mut buf);
+        let stderr = std::io::stderr();
+        let _ = stderr.lock().write_all(buf.as_bytes());
+    });
 }
 
 fn emit_err(as_json: bool, err: &StructuredError) -> u8 {
@@ -170,23 +230,24 @@ pub fn dispatch(cli: Cli) -> u8 {
         } => {
             let (report, maybe_err) = run_doctor(cef_dir.as_deref());
             match maybe_err {
-                None => emit_ok(
-                    as_json,
-                    &report,
-                    &format!(
+                None => emit_ok(as_json, &report, || {
+                    format!(
                         "Environment ready: CEF {} | FFmpeg libx264={} nvenc={} | CPU cores={} | Backends={}",
                         report.cef_version.as_deref().unwrap_or("unknown"),
                         report.has_libx264,
                         report.has_nvenc,
                         report.cpu_cores,
                         report.backends.join(",")
-                    ),
-                ),
+                    )
+                }),
                 Some(err) => {
                     if as_json {
                         println!("{}", json!({ "ok": false, "data": report, "error": err }));
                     } else {
-                        eprintln!("Doctor failed [{:?}]: {}\nHint: {}", err.code, err.message, err.hint);
+                        eprintln!(
+                            "Doctor failed [{:?}]: {}\nHint: {}",
+                            err.code, err.message, err.hint
+                        );
                     }
                     err.exit_code
                 }
@@ -222,10 +283,8 @@ pub fn dispatch(cli: Cli) -> u8 {
                 no_bridge,
             };
             match run_preview_job(&ctx, &job, CancellationHandle::new()) {
-                Ok(res) => emit_ok(
-                    as_json,
-                    &res,
-                    &format!(
+                Ok(res) => emit_ok(as_json, &res, || {
+                    format!(
                         "Rendered {} preview frame(s) in {}ms -> {}",
                         res.frames.len(),
                         res.render_ms,
@@ -234,8 +293,8 @@ pub fn dispatch(cli: Cli) -> u8 {
                             .map(|p| p.display().to_string())
                             .collect::<Vec<_>>()
                             .join(", ")
-                    ),
-                ),
+                    )
+                }),
                 Err(err) => emit_err(as_json, &err),
             }
         }
@@ -274,41 +333,19 @@ pub fn dispatch(cli: Cli) -> u8 {
             };
             let progress_cb: Option<ProgressCallback> = match progress_format {
                 ProgressFormat::None => None,
-                ProgressFormat::Json => Some(Arc::new(|ev: ProgressEvent| {
-                    if let Ok(line) = serde_json::to_string(&ev) {
-                        eprintln!("{line}");
-                    }
-                })),
-                ProgressFormat::Text => Some(Arc::new(|ev: ProgressEvent| {
-                    let fps_s = ev
-                        .fps
-                        .map_or_else(|| "-- fps".to_string(), |f| format!("{f:.1} fps"));
-                    let eta_s = ev
-                        .eta_sec
-                        .map_or_else(|| "ETA --".to_string(), |e| format!("ETA {e:.1}s"));
-                    eprintln!(
-                        "[{:?}] {}/{} frames | workers={} | {} | {}",
-                        ev.event,
-                        ev.completed_frames,
-                        ev.total_frames,
-                        ev.active_workers,
-                        fps_s,
-                        eta_s
-                    );
-                })),
+                ProgressFormat::Json => Some(Arc::new(write_progress_json)),
+                ProgressFormat::Text => Some(Arc::new(write_progress_text)),
             };
             match run_render_job(&ctx, &job, CancellationHandle::new(), progress_cb) {
-                Ok(s) => emit_ok(
-                    as_json,
-                    &s,
-                    &format!(
+                Ok(s) => emit_ok(as_json, &s, || {
+                    format!(
                         "Rendered {} frames in {}ms using {} worker(s) -> {}",
                         s.total_frames,
                         s.elapsed_ms,
                         s.workers_used,
                         s.output_path.display()
-                    ),
-                ),
+                    )
+                }),
                 Err(err) => emit_err(as_json, &err),
             }
         }
@@ -318,6 +355,7 @@ pub fn dispatch(cli: Cli) -> u8 {
         } => {
             let ctx = security.into_runtime_context();
             let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
                 .enable_all()
                 .build()
             else {
@@ -336,6 +374,54 @@ pub fn dispatch(cli: Cli) -> u8 {
                     ErrorCode::InternalError.exit_code()
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cef_rs_core::ProgressEventKind;
+
+    fn sample(event: ProgressEventKind, fps: Option<f64>, eta_sec: Option<f64>) -> ProgressEvent {
+        ProgressEvent {
+            event,
+            completed_frames: 7,
+            total_frames: 24,
+            active_workers: 4,
+            fps,
+            eta_sec,
+        }
+    }
+
+    #[test]
+    fn progress_json_is_exactly_the_serde_line() {
+        let ev = sample(ProgressEventKind::Progress, Some(12.5), Some(3.25));
+        let mut buf = Vec::new();
+        assert!(format_progress_json(&ev, &mut buf));
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            format!("{}\n", serde_json::to_string(&ev).unwrap())
+        );
+    }
+
+    #[test]
+    fn progress_text_matches_legacy_format() {
+        for (fps, eta) in [(Some(12.5), Some(3.25)), (None, None)] {
+            let ev = sample(ProgressEventKind::Progress, fps, eta);
+            let mut out = String::new();
+            format_progress_text(&ev, &mut out);
+            let fps_s = ev
+                .fps
+                .map_or_else(|| "-- fps".to_string(), |f| format!("{f:.1} fps"));
+            let eta_s = ev
+                .eta_sec
+                .map_or_else(|| "ETA --".to_string(), |e| format!("ETA {e:.1}s"));
+            let expected = format!(
+                "[{:?}] {}/{} frames | workers={} | {} | {}\n",
+                ev.event, ev.completed_frames, ev.total_frames, ev.active_workers, fps_s, eta_s
+            );
+            assert_eq!(out, expected);
         }
     }
 }

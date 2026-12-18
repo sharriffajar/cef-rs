@@ -75,7 +75,7 @@ impl CancellationHandle {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+        self.cancelled.load(Ordering::Acquire)
     }
 
     pub fn register_pgid(&self, pgid: i32) {
@@ -102,7 +102,7 @@ impl CancellationHandle {
     }
 
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
+        self.cancelled.store(true, Ordering::Release);
         self.signal_all(libc::SIGTERM);
     }
 
@@ -570,17 +570,20 @@ pub fn run_render_job(
                         fatal_error = Some(err);
                         break;
                     }
-                    if frame >= job.total_frames
-                        || frame < next_submit
-                        || reorder.contains_key(&frame)
-                    {
+                    if frame >= job.total_frames || frame < next_submit {
                         fatal_error = Some(protocol_violation(format!(
                             "FrameReady contained invalid or duplicate frame {frame} on tab {tab_id} (next expected frame: {next_submit}, total: {}).",
                             job.total_frames
                         )));
                         break;
                     }
-                    reorder.insert(frame, slot_id);
+                    if reorder.insert(frame, slot_id).is_some() {
+                        fatal_error = Some(protocol_violation(format!(
+                            "FrameReady contained invalid or duplicate frame {frame} on tab {tab_id} (next expected frame: {next_submit}, total: {}).",
+                            job.total_frames
+                        )));
+                        break;
+                    }
                     idle_tabs.push_back(tab_id);
 
                     while let Some(ready_slot) = reorder.remove(&next_submit) {
@@ -625,13 +628,15 @@ pub fn run_render_job(
                 shm_pool.release(slot_id);
                 dispatcher.mark_encoded();
 
-                let done = dispatcher.next_encode;
-                let elapsed = started.elapsed().as_secs_f64();
-                let fps = (elapsed > 0.05).then(|| (done as f64 / elapsed * 10.0).round() / 10.0);
-                let eta_sec = fps.filter(|&r| r > 0.0).map(|rate| {
-                    ((job.total_frames.saturating_sub(done) as f64 / rate) * 10.0).round() / 10.0
-                });
                 if let Some(cb) = &on_progress {
+                    let done = dispatcher.next_encode;
+                    let elapsed = started.elapsed().as_secs_f64();
+                    let fps =
+                        (elapsed > 0.05).then(|| (done as f64 / elapsed * 10.0).round() / 10.0);
+                    let eta_sec = fps.filter(|&r| r > 0.0).map(|rate| {
+                        ((job.total_frames.saturating_sub(done) as f64 / rate) * 10.0).round()
+                            / 10.0
+                    });
                     cb(ProgressEvent {
                         event: ProgressEventKind::Progress,
                         completed_frames: done,
