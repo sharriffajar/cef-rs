@@ -58,6 +58,10 @@ cargo test --release -p cef-rs-worker
 ./target/release/cef-rs-renderer doctor --cef-dir "$CEF_PATH" --json
 ```
 
+## Robustness Testing (Colab / Kaggle)
+
+Heavy build and robustness testing is intended for hosted notebooks rather than small VPS disks. Open `notebooks/robustness_colab.ipynb` in Colab or Kaggle; it installs dependencies, downloads CEF, builds release binaries, and runs `scripts/robustness-suite.py` (preview determinism, multi-worker MP4 matrices, 1080p, Remotion fixture, audio mux, SSRF/loopback/JS/timeout failures, and MCP cancellation cleanup). Reports are written as `robustness-report.json` and `robustness-report.md` under the notebook work directory.
+
 ## Usage Examples
 
 ```bash
