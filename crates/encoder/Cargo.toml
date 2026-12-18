@@ -1,0 +1,15 @@
+[package]
+name = "cef-rs-encoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Frame sinks (central FFmpeg raw BGRA pipe with optional AAC mux and atomic PNG writer)."
+
+[dependencies]
+cef-rs-core = { workspace = true }
+png = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

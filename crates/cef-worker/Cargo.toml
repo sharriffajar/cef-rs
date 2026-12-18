@@ -1,0 +1,20 @@
+[package]
+name = "cef-rs-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Dedicated CEF Off-Screen Rendering worker binary for cef-rs-renderer."
+
+[[bin]]
+name = "cef-rs-worker"
+path = "src/main.rs"
+
+[dependencies]
+cef = "=158.1.1"
+cef-rs-core = { workspace = true }
+cef-rs-encoder = { workspace = true }
+clap = { workspace = true }
+libc = { workspace = true }
+serde_json = { workspace = true }

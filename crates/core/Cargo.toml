@@ -1,0 +1,16 @@
+[package]
+name = "cef-rs-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Core domain contracts, validation, security policies, chunk planning, and IPC types for cef-rs-renderer."
+
+[dependencies]
+serde = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tempfile = { workspace = true }

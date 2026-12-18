@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>cef-rs-renderer Remotion Adapter Fixture</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #f8fafc;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+      canvas {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="remotion-canvas"></canvas>
+    <script src="./remotion-adapter.js"></script>
+    <script>
+      (function () {
+        const canvas = document.getElementById("remotion-canvas");
+        const ctx = canvas.getContext("2d");
+        const pendingHandles = new Set();
+        let nextHandleId = 1;
+
+        function delayRender(label) {
+          const handle = nextHandleId++;
+          pendingHandles.add(handle);
+          return handle;
+        }
+
+        function continueRender(handle) {
+          pendingHandles.delete(handle);
+        }
+
+        function drawComposition(frame, fps, totalFrames, resolvedDataLabel) {
+          const w = Math.max(16, window.innerWidth);
+          const h = Math.max(16, window.innerHeight);
+          if (canvas.width !== w || canvas.height !== h) {
+            canvas.width = w;
+            canvas.height = h;
+          }
+
+          const total = totalFrames || 120;
+          const progress = Math.min(1, frame / Math.max(1, total - 1));
+
+          ctx.fillStyle = "#0f172a";
+          ctx.fillRect(0, 0, w, h);
+
+          // Grid lines
+          ctx.strokeStyle = "rgba(148, 163, 184, 0.14)";
+          ctx.lineWidth = 1;
+          for (let x = 0; x < w; x += 48) {
+            ctx.beginPath();
+            ctx.moveTo(x, 0);
+            ctx.lineTo(x, h);
+            ctx.stroke();
+          }
+          for (let y = 0; y < h; y += 48) {
+            ctx.beginPath();
+            ctx.moveTo(0, y);
+            ctx.lineTo(w, y);
+            ctx.stroke();
+          }
+
+          // Animated kinetic bar
+          const barW = Math.max(24, (w - 96) * progress);
+          ctx.fillStyle = "#2563eb";
+          ctx.fillRect(48, h * 0.56, barW, 20);
+          ctx.strokeStyle = "#475569";
+          ctx.strokeRect(48, h * 0.56, w - 96, 20);
+
+          // Composition telemetry readout
+          ctx.fillStyle = "#f8fafc";
+          ctx.font = "600 28px system-ui, sans-serif";
+          ctx.fillText("Remotion Composition Fixture", 48, h * 0.34);
+
+          ctx.fillStyle = "#94a3b8";
+          ctx.font = "500 18px monospace";
+          ctx.fillText(
+            `Frame ${String(frame).padStart(4, "0")} / ${total}   FPS ${fps}   ${resolvedDataLabel}`,
+            48,
+            h * 0.45
+          );
+        }
+
+        drawComposition(0, 30, 120, "delayRender: ready");
+
+        if (window.__REMOTION_ADAPTER__ && window.__RENDER_BRIDGE__) {
+          window.__REMOTION_ADAPTER__.attach({
+            getPendingHandles: () => Array.from(pendingHandles),
+            setFrame(frame, fps, totalFrames) {
+              // Simulate async Remotion asset/data resolution guarded by delayRender/continueRender.
+              const handle = delayRender(`async-frame-${frame}`);
+              setTimeout(() => {
+                drawComposition(frame, fps, totalFrames, `delayRender #${handle} drained`);
+                continueRender(handle);
+              }, 12);
+            },
+          });
+        }
+      })();
+    </script>
+  </body>
+</html>

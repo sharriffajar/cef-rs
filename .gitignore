@@ -1,0 +1,10 @@
+/target/
+/.cef/
+/dist/
+node_modules/
+*.mp4
+*.webm
+*.png
+*.log
+*.tmp
+.DS_Store

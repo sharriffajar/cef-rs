@@ -1,0 +1,21 @@
+[package]
+name = "cef-rs-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Pure-Rust AI-first CLI and MCP entrypoint (cef-rs-renderer) with zero libcef linkage."
+
+[[bin]]
+name = "cef-rs-renderer"
+path = "src/main.rs"
+
+[dependencies]
+cef-rs-core = { workspace = true }
+cef-rs-mcp = { workspace = true }
+cef-rs-runtime = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }

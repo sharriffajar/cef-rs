@@ -1,0 +1,623 @@
+use crate::doctor::{locate_worker_binary, resolve_cef_dir};
+use crate::shm_pool::{ShmPool, ShmRegion};
+use crate::worker_ipc::{signal_process_group, spawn_worker, WorkerProcess, WorkerSpawnSpec};
+use cef_rs_core::{
+    ErrorCode, FrameDispatcher, PreviewJob, ProgressEvent, ProgressEventKind, RenderJob,
+    RenderResult, SecurityPolicy, StructuredError, WorkerCommand, WorkerMessage,
+};
+use cef_rs_encoder::{FfmpegPipe, FfmpegPipeConfig};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::BufRead;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, Once};
+use std::time::{Duration, Instant};
+
+pub type ProgressCallback = Arc<dyn Fn(ProgressEvent) + Send + Sync>;
+
+static SUBREAPER_ONCE: Once = Once::new();
+
+/// Installs `PR_SET_CHILD_SUBREAPER` once so orphaned Chromium/GPU grandchildren are reparented
+/// to `cef-rs-renderer` and reaped cleanly even inside containers without `--init`.
+fn ensure_child_subreaper() {
+    SUBREAPER_ONCE.call_once(|| {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+        }
+    });
+}
+
+/// Drains any exited grandchildren without blocking so zero `<defunct>` processes linger.
+fn reap_zombies_nonblocking() {
+    #[cfg(unix)]
+    unsafe {
+        let mut status: libc::c_int = 0;
+        while libc::waitpid(-1, &mut status, libc::WNOHANG) > 0 {}
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeContext {
+    pub policy: SecurityPolicy,
+    pub cef_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewResult {
+    pub frames: Vec<u32>,
+    pub output_paths: Vec<PathBuf>,
+    pub render_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderSummary {
+    pub output_path: PathBuf,
+    pub total_frames: u32,
+    pub elapsed_ms: u64,
+    pub workers_used: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct CancellationHandle {
+    cancelled: Arc<AtomicBool>,
+    active_pgids: Mutex<Vec<i32>>,
+    active_ffmpeg_pid: Arc<Mutex<Option<u32>>>,
+}
+
+impl CancellationHandle {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub fn register_pgid(&self, pgid: i32) {
+        self.active_pgids.lock().unwrap().push(pgid);
+    }
+
+    pub fn unregister_pgid(&self, pgid: i32) {
+        self.active_pgids.lock().unwrap().retain(|&p| p != pgid);
+    }
+
+    pub fn set_ffmpeg_pid(&self, pid: Option<u32>) {
+        *self.active_ffmpeg_pid.lock().unwrap() = pid;
+    }
+
+    fn signal_all(&self, sig: i32) {
+        for pgid in self.active_pgids.lock().unwrap().clone() {
+            signal_process_group(pgid, sig);
+        }
+        if let Some(pid) = *self.active_ffmpeg_pid.lock().unwrap() {
+            unsafe {
+                libc::kill(pid as i32, sig);
+            }
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.signal_all(libc::SIGTERM);
+    }
+
+    pub fn escalate_sigkill(&self) {
+        self.signal_all(libc::SIGKILL);
+    }
+}
+
+fn resolve_worker_and_cef(ctx: &RuntimeContext) -> RenderResult<(PathBuf, PathBuf)> {
+    let worker = locate_worker_binary().ok_or_else(|| {
+        StructuredError::new(
+            ErrorCode::CefNotFound,
+            "Could not locate cef-rs-worker binary adjacent to cef-rs-renderer or in PATH.",
+            "Build `cargo build -p cef-rs-worker` and verify with `cef-rs-renderer doctor`.",
+            false,
+        )
+    })?;
+    let cef_dir = resolve_cef_dir(ctx.cef_dir.as_deref()).ok_or_else(|| {
+        StructuredError::new(
+            ErrorCode::CefNotFound,
+            "CEF binary directory was not found.",
+            "Pass --cef-dir <path> or export CEF_PATH after running scripts/download-cef.sh.",
+            false,
+        )
+    })?;
+    if !cef_dir.join("libcef.so").is_file() {
+        return Err(StructuredError::new(
+            ErrorCode::CefNotFound,
+            format!("libcef.so was not found inside '{}'.", cef_dir.display()),
+            "Run `./scripts/download-cef.sh .cef/linux64` and pass `--cef-dir .cef/linux64`.",
+            false,
+        ));
+    }
+    Ok((worker, cef_dir))
+}
+
+fn push_opt(args: &mut Vec<String>, flag: &str, val: impl ToString) {
+    args.push(flag.to_string());
+    args.push(val.to_string());
+}
+
+fn append_security_flags(args: &mut Vec<String>, policy: &SecurityPolicy) {
+    for origin in &policy.allow_origins {
+        push_opt(args, "--allow-origin", origin);
+    }
+    if let Some(root) = &policy.allow_file_root {
+        push_opt(args, "--allow-file-root", root.to_string_lossy());
+    }
+}
+
+pub fn run_preview_job(
+    ctx: &RuntimeContext,
+    job: &PreviewJob,
+    cancel: Arc<CancellationHandle>,
+) -> RenderResult<PreviewResult> {
+    ensure_child_subreaper();
+    let validated_paths = job.validate(&ctx.policy)?;
+    let (worker_binary, cef_dir) = resolve_worker_and_cef(ctx)?;
+
+    let frames_csv = job.frames.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    let mut args = Vec::with_capacity(26);
+    push_opt(&mut args, "--mode", "preview");
+    push_opt(&mut args, "--tabs", 1);
+    push_opt(&mut args, "--url", &job.url);
+    push_opt(&mut args, "--frames", frames_csv);
+    push_opt(&mut args, "--width", job.width);
+    push_opt(&mut args, "--height", job.height);
+    push_opt(&mut args, "--fps", job.fps);
+    push_opt(&mut args, "--output", job.output_path.to_string_lossy());
+    push_opt(&mut args, "--backend", job.backend.wire_name());
+    push_opt(&mut args, "--bridge-mode", if job.no_bridge { "none" } else { "required" });
+    push_opt(&mut args, "--frame-timeout-ms", job.frame_timeout_ms);
+    if let Some(total) = job.total_frames {
+        push_opt(&mut args, "--total-frames", total);
+    }
+    append_security_flags(&mut args, &ctx.policy);
+
+    let started = Instant::now();
+    let mut worker = spawn_worker(&WorkerSpawnSpec {
+        worker_binary,
+        cef_dir,
+        args,
+        extra_env: Vec::new(),
+        enable_cmd_pipe: false,
+        shm_fd: None,
+        slot_count: None,
+    })?;
+    let pgid = worker.pgid();
+    cancel.register_pgid(pgid);
+
+    let mut written_paths = Vec::with_capacity(validated_paths.len());
+    let mut worker_error = None;
+    let mut render_ms = None;
+
+    let read_res = worker.read_messages(|msg| match msg {
+        WorkerMessage::PreviewWritten { path, .. } => written_paths.push(path),
+        WorkerMessage::Completed { elapsed_ms, .. } => render_ms = Some(elapsed_ms),
+        WorkerMessage::TabError { error, .. } | WorkerMessage::Error(error) if worker_error.is_none() => {
+            worker_error = Some(error);
+        }
+        _ => {}
+    });
+
+    let exit_status = worker.wait();
+    cancel.unregister_pgid(pgid);
+    reap_zombies_nonblocking();
+
+    if cancel.is_cancelled() {
+        return Err(StructuredError::new(
+            ErrorCode::JobCancelled,
+            "Preview render job was cancelled.",
+            "Re-run render_frame when ready.",
+            false,
+        ));
+    }
+    if let Some(err) = worker_error {
+        return Err(err);
+    }
+    read_res?;
+
+    let status = exit_status.map_err(|err| {
+        StructuredError::new(
+            ErrorCode::InternalError,
+            format!("Failed waiting for cef-rs-worker: {err}"),
+            "Retry.",
+            true,
+        )
+    })?;
+    if !status.success() {
+        return Err(StructuredError::new(
+            ErrorCode::InternalError,
+            format!("cef-rs-worker exited abnormally with status {status}."),
+            "Check stderr logs and run `cef-rs-renderer doctor`.",
+            true,
+        ));
+    }
+
+    Ok(PreviewResult {
+        frames: job.frames.clone(),
+        output_paths: if written_paths.is_empty() { validated_paths } else { written_paths },
+        render_ms: render_ms.unwrap_or_else(|| started.elapsed().as_millis() as u64),
+    })
+}
+
+enum EncodeCmd {
+    WriteSlot { frame: u32, slot_id: usize },
+    Finish,
+    Abort,
+}
+
+enum OrchEvent {
+    WorkerMsg(WorkerMessage),
+    WorkerReadErr(StructuredError),
+    WorkerEof,
+    EncodeWritten { slot_id: usize },
+    EncodeFailed(StructuredError),
+}
+
+fn spawn_ffmpeg_writer_thread(
+    mut ffmpeg: FfmpegPipe,
+    region: Arc<ShmRegion>,
+    event_tx: mpsc::Sender<OrchEvent>,
+) -> (mpsc::Sender<EncodeCmd>, std::thread::JoinHandle<RenderResult<()>>) {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<EncodeCmd>();
+    let handle = std::thread::spawn(move || -> RenderResult<()> {
+        while let Ok(cmd) = cmd_rx.recv() {
+            match cmd {
+                EncodeCmd::WriteSlot { frame, slot_id } => {
+                    let slice = region.slot_slice(slot_id);
+                    if let Err(err) = ffmpeg.write_bgra_frame(frame, slice) {
+                        let _ = event_tx.send(OrchEvent::EncodeFailed(err.clone()));
+                        ffmpeg.abort_pipe();
+                        return Err(err);
+                    }
+                    let _ = event_tx.send(OrchEvent::EncodeWritten { slot_id });
+                }
+                EncodeCmd::Finish => return ffmpeg.finish_pipe(),
+                EncodeCmd::Abort => {
+                    ffmpeg.abort_pipe();
+                    return Ok(());
+                }
+            }
+        }
+        ffmpeg.abort_pipe();
+        Ok(())
+    });
+    (cmd_tx, handle)
+}
+
+fn spawn_progress_reader_thread(
+    mut reader: std::io::BufReader<std::fs::File>,
+    event_tx: mpsc::Sender<OrchEvent>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    let _ = event_tx.send(OrchEvent::WorkerEof);
+                    break;
+                }
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        if let Ok(msg) = serde_json::from_str::<WorkerMessage>(trimmed) {
+                            if event_tx.send(OrchEvent::WorkerMsg(msg)).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = event_tx.send(OrchEvent::WorkerReadErr(StructuredError::new(
+                        ErrorCode::InternalError,
+                        format!("Failed reading worker IPC stream: {err}"),
+                        "Retry the render; worker IPC pipe closed unexpectedly.",
+                        true,
+                    )));
+                    break;
+                }
+            }
+        }
+    })
+}
+
+fn dispatch_available(
+    idle_tabs: &mut VecDeque<usize>,
+    shm_pool: &mut ShmPool,
+    dispatcher: &mut FrameDispatcher,
+    worker: &mut WorkerProcess,
+) -> RenderResult<()> {
+    while !idle_tabs.is_empty() && shm_pool.free_count() > 0 {
+        let Some(frame) = dispatcher.next_frame_if_allowed() else {
+            break;
+        };
+        let Some(slot_id) = shm_pool.acquire() else {
+            break;
+        };
+        let tab_id = idle_tabs.pop_front().unwrap();
+        if let Err(err) = worker.send_command(&WorkerCommand::AssignFrame {
+            tab_id,
+            frame,
+            slot_id,
+        }) {
+            shm_pool.release(slot_id);
+            idle_tabs.push_front(tab_id);
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+pub fn run_render_job(
+    ctx: &RuntimeContext,
+    job: &RenderJob,
+    cancel: Arc<CancellationHandle>,
+    on_progress: Option<ProgressCallback>,
+) -> RenderResult<RenderSummary> {
+    ensure_child_subreaper();
+    let resolved_output = job.validate(&ctx.policy)?;
+    let (worker_binary, cef_dir) = resolve_worker_and_cef(ctx)?;
+
+    let tabs = job.workers.max(1).min(job.total_frames as usize);
+    let mut dispatcher = FrameDispatcher::new(job.total_frames, tabs);
+    let slot_count = dispatcher.window_size + 2;
+    let mut shm_pool = ShmPool::new(slot_count, job.width, job.height)?;
+
+    let duration_sec = job.audio_path.as_ref().map(|_| job.total_frames as f64 / job.fps as f64);
+    let ffmpeg = FfmpegPipe::spawn(&FfmpegPipeConfig {
+        width: job.width,
+        height: job.height,
+        fps: job.fps,
+        encoding: &job.encoding,
+        output_path: &resolved_output,
+        audio_path: job.audio_path.as_deref(),
+        duration_sec,
+        prefer_nvenc: job.backend.is_gpu(),
+    })?;
+    cancel.set_ffmpeg_pid(Some(ffmpeg.child_id()));
+
+    let mut args = Vec::with_capacity(26);
+    push_opt(&mut args, "--mode", "render");
+    push_opt(&mut args, "--tabs", tabs);
+    push_opt(&mut args, "--url", &job.url);
+    push_opt(&mut args, "--width", job.width);
+    push_opt(&mut args, "--height", job.height);
+    push_opt(&mut args, "--fps", job.fps);
+    push_opt(&mut args, "--total-frames", job.total_frames);
+    push_opt(&mut args, "--backend", job.backend.wire_name());
+    push_opt(&mut args, "--bridge-mode", "required");
+    push_opt(&mut args, "--frame-timeout-ms", job.frame_timeout_ms);
+    append_security_flags(&mut args, &ctx.policy);
+
+    let started = Instant::now();
+    let mut worker = match spawn_worker(&WorkerSpawnSpec {
+        worker_binary,
+        cef_dir,
+        args,
+        extra_env: Vec::new(),
+        enable_cmd_pipe: true,
+        shm_fd: Some(shm_pool.raw_fd()),
+        slot_count: Some(slot_count),
+    }) {
+        Ok(w) => w,
+        Err(err) => {
+            ffmpeg.abort_pipe();
+            cancel.set_ffmpeg_pid(None);
+            reap_zombies_nonblocking();
+            emit_terminal(&on_progress, ProgressEventKind::Failed, 0, job.total_frames);
+            return Err(err);
+        }
+    };
+
+    let pgid = worker.pgid();
+    cancel.register_pgid(pgid);
+
+    let (event_tx, event_rx) = mpsc::channel::<OrchEvent>();
+    let (encode_tx, encode_handle) =
+        spawn_ffmpeg_writer_thread(ffmpeg, shm_pool.region(), event_tx.clone());
+    let progress_reader = worker
+        .take_progress_reader()
+        .expect("freshly spawned worker always owns progress reader");
+    let reader_handle = spawn_progress_reader_thread(progress_reader, event_tx);
+
+    let mut idle_tabs: VecDeque<usize> = VecDeque::with_capacity(tabs);
+    let mut reorder: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut next_submit: u32 = 0;
+    let mut fatal_error: Option<StructuredError> = None;
+    let mut worker_eof = false;
+
+    while !dispatcher.is_complete() {
+        if cancel.is_cancelled() {
+            break;
+        }
+        match event_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(OrchEvent::WorkerMsg(msg)) => match msg {
+                WorkerMessage::WorkerReady { .. } => {}
+                WorkerMessage::TabReady { tab_id } => {
+                    idle_tabs.push_back(tab_id);
+                    if let Err(err) = dispatch_available(&mut idle_tabs, &mut shm_pool, &mut dispatcher, &mut worker) {
+                        fatal_error = Some(err);
+                        break;
+                    }
+                }
+                WorkerMessage::FrameReady { tab_id, frame, slot_id } => {
+                    reorder.insert(frame, slot_id);
+                    idle_tabs.push_back(tab_id);
+
+                    while let Some(ready_slot) = reorder.remove(&next_submit) {
+                        if encode_tx
+                            .send(EncodeCmd::WriteSlot {
+                                frame: next_submit,
+                                slot_id: ready_slot,
+                            })
+                            .is_err()
+                        {
+                            fatal_error = Some(StructuredError::new(
+                                ErrorCode::EncoderFailed,
+                                "FFmpeg writer thread terminated unexpectedly.",
+                                "Inspect FFmpeg stderr logs and disk space.",
+                                true,
+                            ));
+                            break;
+                        }
+                        next_submit += 1;
+                    }
+                    if fatal_error.is_some() {
+                        break;
+                    }
+                    if let Err(err) = dispatch_available(&mut idle_tabs, &mut shm_pool, &mut dispatcher, &mut worker) {
+                        fatal_error = Some(err);
+                        break;
+                    }
+                }
+                WorkerMessage::TabError { error, .. } | WorkerMessage::Error(error) => {
+                    fatal_error = Some(error);
+                    break;
+                }
+                WorkerMessage::PreviewWritten { .. } | WorkerMessage::Completed { .. } => {}
+            },
+            Ok(OrchEvent::EncodeWritten { slot_id }) => {
+                shm_pool.release(slot_id);
+                dispatcher.mark_encoded();
+
+                let done = dispatcher.next_encode;
+                let elapsed = started.elapsed().as_secs_f64();
+                let fps = (elapsed > 0.05).then(|| (done as f64 / elapsed * 10.0).round() / 10.0);
+                let eta_sec = fps.filter(|&r| r > 0.0).map(|rate| {
+                    ((job.total_frames.saturating_sub(done) as f64 / rate) * 10.0).round() / 10.0
+                });
+                if let Some(cb) = &on_progress {
+                    cb(ProgressEvent {
+                        event: ProgressEventKind::Progress,
+                        completed_frames: done,
+                        total_frames: job.total_frames,
+                        active_workers: tabs,
+                        fps,
+                        eta_sec,
+                    });
+                }
+
+                if !dispatcher.is_complete() {
+                    if let Err(err) = dispatch_available(&mut idle_tabs, &mut shm_pool, &mut dispatcher, &mut worker) {
+                        fatal_error = Some(err);
+                        break;
+                    }
+                }
+            }
+            Ok(OrchEvent::EncodeFailed(err)) | Ok(OrchEvent::WorkerReadErr(err)) => {
+                fatal_error = Some(err);
+                break;
+            }
+            Ok(OrchEvent::WorkerEof) => {
+                worker_eof = true;
+                if next_submit < job.total_frames {
+                    fatal_error = Some(StructuredError::new(
+                        ErrorCode::InternalError,
+                        format!(
+                            "cef-rs-worker closed IPC stream early after {next_submit}/{} frames.",
+                            job.total_frames
+                        ),
+                        "Check stderr logs and run `cef-rs-renderer doctor`.",
+                        true,
+                    ));
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if !dispatcher.is_complete() {
+                    fatal_error = Some(StructuredError::new(
+                        ErrorCode::InternalError,
+                        "Orchestrator event channel disconnected before render completion.",
+                        "Retry the render.",
+                        true,
+                    ));
+                }
+                break;
+            }
+        }
+    }
+
+    // Tear down worker and central FFmpeg cleanly.
+    if fatal_error.is_some() || cancel.is_cancelled() {
+        let _ = worker.send_command(&WorkerCommand::Shutdown);
+        worker.close_cmd_pipe();
+        let _ = encode_tx.send(EncodeCmd::Abort);
+        cancel.cancel();
+        worker.terminate_and_reap();
+        let _ = encode_handle.join();
+        let _ = reader_handle.join();
+        cancel.unregister_pgid(pgid);
+        cancel.set_ffmpeg_pid(None);
+        reap_zombies_nonblocking();
+
+        if let Some(err) = fatal_error {
+            emit_terminal(&on_progress, ProgressEventKind::Failed, dispatcher.next_encode, job.total_frames);
+            return Err(err);
+        }
+        emit_terminal(&on_progress, ProgressEventKind::Cancelled, dispatcher.next_encode, job.total_frames);
+        return Err(StructuredError::new(
+            ErrorCode::JobCancelled,
+            "Render job was cancelled by caller.",
+            "Start a new render job when ready.",
+            false,
+        ));
+    }
+
+    // Success path: ask worker to shut down, finalize central FFmpeg (atomic rename), reap worker.
+    let _ = worker.send_command(&WorkerCommand::Shutdown);
+    worker.close_cmd_pipe();
+    let _ = encode_tx.send(EncodeCmd::Finish);
+
+    let encode_result = match encode_handle.join() {
+        Ok(res) => res,
+        Err(_) => Err(StructuredError::new(
+            ErrorCode::EncoderFailed,
+            "FFmpeg writer thread panicked during finalization.",
+            "Inspect FFmpeg stderr logs and disk space.",
+            false,
+        )),
+    };
+
+    if !worker_eof {
+        let _ = worker.wait_or_terminate(Duration::from_secs(6));
+    } else {
+        let _ = worker.wait();
+    }
+    let _ = reader_handle.join();
+    cancel.unregister_pgid(pgid);
+    cancel.set_ffmpeg_pid(None);
+    reap_zombies_nonblocking();
+
+    if let Err(err) = encode_result {
+        emit_terminal(&on_progress, ProgressEventKind::Failed, dispatcher.next_encode, job.total_frames);
+        return Err(err);
+    }
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    emit_terminal(&on_progress, ProgressEventKind::Completed, job.total_frames, job.total_frames);
+    Ok(RenderSummary {
+        output_path: resolved_output,
+        total_frames: job.total_frames,
+        elapsed_ms,
+        workers_used: tabs,
+    })
+}
+
+fn emit_terminal(cb: &Option<ProgressCallback>, kind: ProgressEventKind, completed_frames: u32, total_frames: u32) {
+    if let Some(callback) = cb {
+        callback(ProgressEvent {
+            event: kind,
+            completed_frames,
+            total_frames,
+            active_workers: 0,
+            fps: None,
+            eta_sec: Some(0.0),
+        });
+    }
+}

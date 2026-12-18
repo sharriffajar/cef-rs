@@ -1,0 +1,167 @@
+use cef_rs_core::{RenderBackend, SecurityPolicy};
+use clap::{Parser, ValueEnum};
+use std::path::PathBuf;
+
+pub const NO_BRIDGE_CHILD_SWITCH: &str = "cef-rs-no-bridge";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum WorkerMode {
+    Render,
+    Preview,
+    Probe,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BridgeMode {
+    Required,
+    None,
+}
+
+#[derive(Debug, Clone, Parser)]
+#[command(name = "cef-rs-worker", about = "Internal CEF OSR multi-tab rendering worker")]
+pub struct WorkerArgs {
+    #[arg(long, value_enum)]
+    pub mode: WorkerMode,
+    #[arg(long)]
+    pub cef_dir: PathBuf,
+    #[arg(long)]
+    pub url: Option<String>,
+    #[arg(long, default_value_t = 1280)]
+    pub width: u32,
+    #[arg(long, default_value_t = 720)]
+    pub height: u32,
+    #[arg(long, default_value_t = 30)]
+    pub fps: u32,
+    #[arg(long, default_value_t = 1)]
+    pub tabs: usize,
+    #[arg(long, value_delimiter = ',')]
+    pub frames: Vec<u32>,
+    #[arg(long)]
+    pub total_frames: Option<u32>,
+    #[arg(long)]
+    pub output: Option<PathBuf>,
+    #[arg(long)]
+    pub cache_dir: Option<PathBuf>,
+    #[arg(long, default_value = "cpu-swiftshader")]
+    pub backend: RenderBackend,
+    #[arg(long, value_enum, default_value_t = BridgeMode::Required)]
+    pub bridge_mode: BridgeMode,
+    #[arg(long = "allow-origin")]
+    pub allow_origins: Vec<String>,
+    #[arg(long)]
+    pub allow_file_root: Option<PathBuf>,
+    #[arg(long, default_value_t = 30_000)]
+    pub frame_timeout_ms: u64,
+    #[arg(long)]
+    pub progress_fd: Option<i32>,
+    #[arg(long)]
+    pub cmd_fd: Option<i32>,
+    #[arg(long)]
+    pub shm_fd: Option<i32>,
+    #[arg(long)]
+    pub slot_count: Option<usize>,
+}
+
+impl WorkerArgs {
+    pub fn security_policy(&self) -> SecurityPolicy {
+        SecurityPolicy {
+            allow_origins: self.allow_origins.clone(),
+            allow_file_root: self.allow_file_root.clone(),
+            allowed_dir: None,
+        }
+    }
+
+    pub fn effective_tabs(&self) -> usize {
+        match self.mode {
+            WorkerMode::Render => self.tabs.max(1),
+            WorkerMode::Preview => 1,
+            WorkerMode::Probe => 0,
+        }
+    }
+}
+
+/// Computes Chromium/CEF switches for the backend. Guardrail #1: NEVER emits `--disable-gpu`.
+/// Includes safe headless memory-trimming switches to keep shared multi-tab PSS compact.
+pub fn chromium_switches_for_backend(backend: RenderBackend) -> Vec<(&'static str, Option<&'static str>)> {
+    let mut switches = vec![
+        ("disable-dev-shm-usage", None),
+        ("autoplay-policy", Some("no-user-gesture-required")),
+        ("disable-background-timer-throttling", None),
+        ("disable-renderer-backgrounding", None),
+        ("disable-backgrounding-occluded-windows", None),
+        ("mute-audio", None),
+        ("disable-gpu-shader-disk-cache", None),
+        ("disable-extensions", None),
+        ("disable-component-update", None),
+        ("disable-background-networking", None),
+        ("use-gl", Some("angle")),
+    ];
+
+    let angle = match backend {
+        RenderBackend::CpuSwiftShader => "swiftshader",
+        RenderBackend::GpuVulkan => "vulkan",
+        RenderBackend::GpuEgl => "gl-egl",
+        RenderBackend::GpuD3d11 => "d3d11",
+        RenderBackend::GpuMetal => "metal",
+    };
+    switches.push(("use-angle", Some(angle)));
+
+    if backend.is_gpu() {
+        if backend == RenderBackend::GpuVulkan {
+            switches.push(("enable-features", Some("Vulkan")));
+        }
+        switches.push(("enable-gpu-rasterization", None));
+        switches.push(("ignore-gpu-blocklist", None));
+    } else {
+        switches.push(("enable-unsafe-swiftshader", None));
+    }
+
+    #[cfg(target_os = "linux")]
+    if matches!(backend, RenderBackend::CpuSwiftShader | RenderBackend::GpuVulkan | RenderBackend::GpuEgl) {
+        switches.push(("ozone-platform", Some("headless")));
+    }
+
+    switches
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Exhaustive proof (Bug #5 / Guardrail #1) over ALL 5 RenderBackend variants + headless memory switches.
+    #[test]
+    fn proof_all_backends_satisfy_guardrail_1_and_memory_trim_contracts() {
+        let all = [
+            RenderBackend::CpuSwiftShader,
+            RenderBackend::GpuVulkan,
+            RenderBackend::GpuEgl,
+            RenderBackend::GpuD3d11,
+            RenderBackend::GpuMetal,
+        ];
+        for backend in all {
+            let sw = chromium_switches_for_backend(backend);
+            assert!(!sw.iter().any(|(k, _)| *k == "disable-gpu"), "{backend:?} emitted forbidden --disable-gpu");
+            assert!(sw.iter().any(|(k, v)| *k == "use-gl" && *v == Some("angle")), "{backend:?} missing --use-gl=angle");
+            assert!(sw.iter().any(|(k, v)| *k == "use-angle" && v.is_some()), "{backend:?} missing --use-angle");
+            for trim in [
+                "disable-gpu-shader-disk-cache",
+                "disable-extensions",
+                "disable-component-update",
+                "disable-background-networking",
+            ] {
+                assert!(sw.iter().any(|(k, _)| *k == trim), "{backend:?} missing --{trim}");
+            }
+            if backend.is_gpu() {
+                assert!(sw.iter().any(|(k, _)| *k == "ignore-gpu-blocklist"));
+                assert!(sw.iter().any(|(k, _)| *k == "enable-gpu-rasterization"));
+                assert!(!sw.iter().any(|(k, _)| *k == "enable-unsafe-swiftshader"));
+            } else {
+                assert!(sw.iter().any(|(k, _)| *k == "enable-unsafe-swiftshader"));
+                assert!(!sw.iter().any(|(k, _)| *k == "ignore-gpu-blocklist"));
+            }
+            if backend == RenderBackend::GpuVulkan {
+                assert!(sw.iter().any(|(k, v)| *k == "enable-features" && *v == Some("Vulkan")));
+            }
+        }
+    }
+}
