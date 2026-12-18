@@ -831,7 +831,7 @@ mod tests {
         let mut rng = Rng(0x57E9_9E20_0001_0002);
         let valid_buf = vec![0u8; 4 * 4 * 4];
 
-        for run in 0..200 {
+        for run in 0..200usize {
             let len = rng.range(1, 20) as usize;
             let frames: Vec<u32> = (0..len)
                 .map(|i| (i as u32) * 3 + (run as u32 % 5))
