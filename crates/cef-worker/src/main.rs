@@ -12,19 +12,20 @@ use cef::{
 };
 use cef_rs_core::{
     expand_preview_paths, ErrorCode, FrameSink, StructuredError, WorkerCommand, WorkerMessage,
+    WORKER_PROTOCOL_VERSION,
 };
 use cef_rs_encoder::PngSink;
 use clap::Parser;
 use client::{dispatch_action, ShutdownCoordinator, WorkerClient};
 use flags::{WorkerArgs, WorkerMode};
 use shm::WorkerShm;
-use stepper::{BackgroundEncoder, FrameStepper, ProgressWriter, PumpSignal};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::os::fd::FromRawFd;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use stepper::{BackgroundEncoder, FrameStepper, ProgressWriter, PumpSignal};
 
 const TEARDOWN_FALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -70,6 +71,7 @@ fn spawn_cmd_reader(
     cmd_fd: i32,
     cmd_queue: Arc<Mutex<VecDeque<WorkerCommand>>>,
     pump_signal: Arc<PumpSignal>,
+    progress: Arc<Mutex<ProgressWriter>>,
 ) {
     std::thread::spawn(move || {
         let mut reader = BufReader::new(unsafe { File::from_raw_fd(cmd_fd) });
@@ -85,11 +87,27 @@ fn spawn_cmd_reader(
                 Ok(_) => {
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
-                        if let Ok(cmd) = serde_json::from_str::<WorkerCommand>(trimmed) {
-                            let is_shutdown = cmd == WorkerCommand::Shutdown;
-                            cmd_queue.lock().unwrap().push_back(cmd);
-                            pump_signal.schedule_work(0);
-                            if is_shutdown {
+                        match serde_json::from_str::<WorkerCommand>(trimmed) {
+                            Ok(cmd) => {
+                                let is_shutdown = cmd == WorkerCommand::Shutdown;
+                                cmd_queue.lock().unwrap().push_back(cmd);
+                                pump_signal.schedule_work(0);
+                                if is_shutdown {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                let preview: String = trimmed.chars().take(160).collect();
+                                progress.lock().unwrap().send(&WorkerMessage::Error(
+                                    StructuredError::new(
+                                        ErrorCode::InternalError,
+                                        format!("Malformed worker command: {err} (payload: {preview})"),
+                                        "Ensure cef-rs-renderer and cef-rs-worker are built from the same revision.",
+                                        false,
+                                    ),
+                                ));
+                                cmd_queue.lock().unwrap().push_back(WorkerCommand::Shutdown);
+                                pump_signal.schedule_work(0);
                                 break;
                             }
                         }
@@ -116,14 +134,24 @@ fn main() {
         flags::BridgeMode::Required,
         PumpSignal::new(),
     );
-    let sub_exit = execute_process(Some(main_args), Some(&mut subprocess_app), std::ptr::null_mut());
+    let sub_exit = execute_process(
+        Some(main_args),
+        Some(&mut subprocess_app),
+        std::ptr::null_mut(),
+    );
     if sub_exit >= 0 {
         std::process::exit(sub_exit);
     }
 
     let args = WorkerArgs::parse();
     if args.mode == WorkerMode::Probe {
-        println!(r#"{{"cef_version":"158.0.7"}}"#);
+        let cef_version = format!(
+            "{}.{}.{}",
+            cef::sys::CEF_VERSION_MAJOR,
+            cef::sys::CEF_VERSION_MINOR,
+            cef::sys::CEF_VERSION_PATCH
+        );
+        println!("{}", serde_json::json!({ "cef_version": cef_version }));
         std::process::exit(0);
     }
 
@@ -134,7 +162,12 @@ fn main() {
     set_cloexec(args.shm_fd);
 
     let progress = Arc::new(Mutex::new(ProgressWriter::from_raw_fd(args.progress_fd)));
-    let url = require_arg(args.url.clone(), "--url", "Launch via cef-rs-renderer.", &progress);
+    let url = require_arg(
+        args.url.clone(),
+        "--url",
+        "Launch via cef-rs-renderer.",
+        &progress,
+    );
     let cache_dir = require_arg(
         args.cache_dir.clone(),
         "--cache-dir",
@@ -153,7 +186,12 @@ fn main() {
 
     // Map parent-owned memfd in multi-tab Render mode (fstat validated before mmap).
     let shm: Option<Arc<WorkerShm>> = if args.mode == WorkerMode::Render {
-        let shm_fd = require_arg(args.shm_fd, "--shm-fd", "Launch via cef-rs-renderer.", &progress);
+        let shm_fd = require_arg(
+            args.shm_fd,
+            "--shm-fd",
+            "Launch via cef-rs-renderer.",
+            &progress,
+        );
         let slot_count = require_arg(
             args.slot_count,
             "--slot-count",
@@ -171,8 +209,18 @@ fn main() {
     // Spawn non-CEF cmd-fd reader thread in Render mode (commands dispatched strictly on TID_UI).
     let cmd_queue: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
     if args.mode == WorkerMode::Render {
-        let cmd_fd = require_arg(args.cmd_fd, "--cmd-fd", "Launch via cef-rs-renderer.", &progress);
-        spawn_cmd_reader(cmd_fd, Arc::clone(&cmd_queue), Arc::clone(&pump_signal));
+        let cmd_fd = require_arg(
+            args.cmd_fd,
+            "--cmd-fd",
+            "Launch via cef-rs-renderer.",
+            &progress,
+        );
+        spawn_cmd_reader(
+            cmd_fd,
+            Arc::clone(&cmd_queue),
+            Arc::clone(&pump_signal),
+            Arc::clone(&progress),
+        );
     }
 
     let mut steppers: HashMap<usize, Arc<Mutex<FrameStepper>>> = HashMap::with_capacity(tab_count);
@@ -199,10 +247,16 @@ fn main() {
             }
         }
         WorkerMode::Preview => {
-            let output = require_arg(args.output.clone(), "--output", "Launch via cef-rs-renderer.", &progress);
+            let output = require_arg(
+                args.output.clone(),
+                "--output",
+                "Launch via cef-rs-renderer.",
+                &progress,
+            );
             let preview_paths = expand_preview_paths(&output, &args.frames);
             let sink: Box<dyn FrameSink> = Box::new(PngSink::new(preview_paths.clone()));
-            let encoder = BackgroundEncoder::spawn(sink, args.width, args.height, Arc::clone(&pump_signal));
+            let encoder =
+                BackgroundEncoder::spawn(sink, args.width, args.height, Arc::clone(&pump_signal));
             let stepper = Arc::new(Mutex::new(FrameStepper::new(
                 0,
                 WorkerMode::Preview,
@@ -242,7 +296,13 @@ fn main() {
         ..Default::default()
     };
 
-    if initialize(Some(main_args), Some(&settings), Some(&mut cef_app), std::ptr::null_mut()) == 0 {
+    if initialize(
+        Some(main_args),
+        Some(&settings),
+        Some(&mut cef_app),
+        std::ptr::null_mut(),
+    ) == 0
+    {
         fail_and_exit(
             &progress,
             StructuredError::new(
@@ -306,13 +366,16 @@ fn main() {
     let mut shutdown_started_at: Option<Instant> = None;
 
     if let Some(err) = &init_failed {
-        progress.lock().unwrap().send(&WorkerMessage::Error(err.clone()));
-        coordinator.request_shutdown();
-    } else if args.mode == WorkerMode::Render {
         progress
             .lock()
             .unwrap()
-            .send(&WorkerMessage::WorkerReady { tabs: tab_count });
+            .send(&WorkerMessage::Error(err.clone()));
+        coordinator.request_shutdown();
+    } else if args.mode == WorkerMode::Render {
+        progress.lock().unwrap().send(&WorkerMessage::WorkerReady {
+            tabs: tab_count,
+            protocol_version: WORKER_PROTOCOL_VERSION,
+        });
     }
 
     // Event-driven low-latency multi-tab TID_UI message pump loop.
@@ -323,7 +386,9 @@ fn main() {
             }
         }
 
-        let any_active = steppers.values().any(|s| s.lock().unwrap().is_active_frame());
+        let any_active = steppers
+            .values()
+            .any(|s| s.lock().unwrap().is_active_frame());
         let max_sleep = if any_active || close_initiated {
             Duration::from_millis(1)
         } else {
@@ -351,7 +416,11 @@ fn main() {
             let next_cmd = cmd_queue.lock().unwrap().pop_front();
             let Some(cmd) = next_cmd else { break };
             match cmd {
-                WorkerCommand::AssignFrame { tab_id, frame, slot_id } => {
+                WorkerCommand::AssignFrame {
+                    tab_id,
+                    frame,
+                    slot_id,
+                } => {
                     if !close_initiated {
                         if let Some(stepper) = steppers.get(&tab_id) {
                             let action = stepper.lock().unwrap().assign_frame(frame, slot_id);
@@ -401,9 +470,13 @@ fn main() {
         .as_ref()
         .map(|e| e.exit_code as i32)
         .or_else(|| {
-            steppers
-                .values()
-                .find_map(|s| s.lock().unwrap().fatal_error.as_ref().map(|e| e.exit_code as i32))
+            steppers.values().find_map(|s| {
+                s.lock()
+                    .unwrap()
+                    .fatal_error
+                    .as_ref()
+                    .map(|e| e.exit_code as i32)
+            })
         })
         .unwrap_or(0);
     std::process::exit(exit_code);

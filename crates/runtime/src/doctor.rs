@@ -62,7 +62,9 @@ pub fn locate_worker_binary() -> Option<PathBuf> {
 }
 
 pub fn run_doctor(explicit_cef_dir: Option<&Path>) -> (DoctorReport, Option<StructuredError>) {
-    let cpu_cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let cpu_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
     let (ffmpeg_version, has_libx264, has_nvenc) = probe_ffmpeg();
     let cef_worker_path = locate_worker_binary();
     let cef_dir = resolve_cef_dir(explicit_cef_dir);
@@ -110,14 +112,22 @@ pub fn run_doctor(explicit_cef_dir: Option<&Path>) -> (DoctorReport, Option<Stru
         )));
     }
     if !missing_shared_libs.is_empty() {
-        return (report, Some(StructuredError::new(
-            ErrorCode::MissingSharedLibs,
-            format!("Missing required shared libraries for CEF: {}", missing_shared_libs.join(", ")),
-            "Install the Ubuntu/Debian headless Chromium system libraries listed in README.md.",
-            false,
-        )));
+        return (
+            report,
+            Some(StructuredError::new(
+                ErrorCode::MissingSharedLibs,
+                format!(
+                    "Missing required shared libraries for CEF: {}",
+                    missing_shared_libs.join(", ")
+                ),
+                "Install the Ubuntu/Debian headless Chromium system libraries listed in README.md.",
+                false,
+            )),
+        );
     }
-    let libcef_present = cef_dir.as_ref().is_some_and(|d| d.join("libcef.so").is_file());
+    let libcef_present = cef_dir
+        .as_ref()
+        .is_some_and(|d| d.join("libcef.so").is_file());
     if cef_worker_path.is_none() || !libcef_present || cef_version.is_none() {
         return (report, Some(StructuredError::new(
             ErrorCode::CefNotFound,
@@ -135,7 +145,12 @@ fn probe_ffmpeg() -> (Option<String>, bool, bool) {
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next().map(|l| l.trim().to_string()));
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .next()
+                .map(|l| l.trim().to_string())
+        });
     if version.is_none() {
         return (None, false, false);
     }
@@ -146,7 +161,11 @@ fn probe_ffmpeg() -> (Option<String>, bool, bool) {
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
-    (version, encoders.contains("libx264"), encoders.contains("h264_nvenc"))
+    (
+        version,
+        encoders.contains("libx264"),
+        encoders.contains("h264_nvenc"),
+    )
 }
 
 fn probe_ldd(target: &Path, cef_dir: &Path) -> Vec<String> {

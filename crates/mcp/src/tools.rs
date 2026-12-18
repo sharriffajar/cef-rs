@@ -75,29 +75,52 @@ pub fn json_tool_result<T: Serialize>(value: &T) -> CallToolResult {
     )])
 }
 
-fn parse_opt<T: FromStr<Err = String> + Default>(raw: Option<&str>, hint: &str) -> Result<T, CallToolResult> {
+fn parse_opt<T: FromStr<Err = String> + Default>(
+    raw: Option<&str>,
+    hint: &str,
+) -> Result<T, CallToolResult> {
     match raw {
         Some(s) => s.parse::<T>().map_err(|msg| {
-            error_tool_result(&StructuredError::new(ErrorCode::InvalidArguments, msg, hint, false))
+            error_tool_result(&StructuredError::new(
+                ErrorCode::InvalidArguments,
+                msg,
+                hint,
+                false,
+            ))
         }),
         None => Ok(T::default()),
     }
 }
 
 pub async fn handle_doctor(manager: &JobManager, params: DoctorParams) -> CallToolResult {
-    let explicit = params.cef_dir.or_else(|| manager.runtime_context().cef_dir.clone());
+    let explicit = params
+        .cef_dir
+        .or_else(|| manager.runtime_context().cef_dir.clone());
     let task = tokio::task::spawn_blocking(move || run_doctor(explicit.as_deref()));
     match tokio::time::timeout(Duration::from_secs(10), task).await {
         Ok(Ok((report, None))) => json_tool_result(&report),
-        Ok(Ok((report, Some(err)))) => {
-            CallToolResult::error(vec![ContentBlock::text(json!({ "error": err, "data": report }).to_string())])
-        }
-        Ok(Err(_)) => error_tool_result(&StructuredError::new(ErrorCode::InternalError, "Doctor probe task panicked.", "Retry doctor.", true)),
-        Err(_) => error_tool_result(&StructuredError::new(ErrorCode::InternalError, "Doctor probe exceeded 10s timeout.", "Check system I/O and retry.", true)),
+        Ok(Ok((report, Some(err)))) => CallToolResult::error(vec![ContentBlock::text(
+            json!({ "error": err, "data": report }).to_string(),
+        )]),
+        Ok(Err(_)) => error_tool_result(&StructuredError::new(
+            ErrorCode::InternalError,
+            "Doctor probe task panicked.",
+            "Retry doctor.",
+            true,
+        )),
+        Err(_) => error_tool_result(&StructuredError::new(
+            ErrorCode::InternalError,
+            "Doctor probe exceeded 10s timeout.",
+            "Check system I/O and retry.",
+            true,
+        )),
     }
 }
 
-pub async fn handle_render_frame(manager: &JobManager, params: RenderFrameParams) -> CallToolResult {
+pub async fn handle_render_frame(
+    manager: &JobManager,
+    params: RenderFrameParams,
+) -> CallToolResult {
     let return_base64 = params.return_base64.unwrap_or(false);
     if return_base64 && params.frames.len() > 1 {
         return error_tool_result(&StructuredError::new(
@@ -107,7 +130,10 @@ pub async fn handle_render_frame(manager: &JobManager, params: RenderFrameParams
             false,
         ));
     }
-    let backend = match parse_opt::<RenderBackend>(params.backend.as_deref(), "Use cpu-swiftshader, gpu-vulkan, gpu-egl, gpu-d3d11, or gpu-metal.") {
+    let backend = match parse_opt::<RenderBackend>(
+        params.backend.as_deref(),
+        "Use cpu-swiftshader, gpu-vulkan, gpu-egl, gpu-d3d11, or gpu-metal.",
+    ) {
         Ok(b) => b,
         Err(res) => return res,
     };
@@ -128,10 +154,19 @@ pub async fn handle_render_frame(manager: &JobManager, params: RenderFrameParams
 
     match manager.run_preview(job).await {
         Ok(result) => {
-            let mut contents = vec![ContentBlock::text(serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_string()))];
+            let mut contents = vec![ContentBlock::text(
+                serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_string()),
+            )];
             if return_base64 {
-                if let Some(bytes) = result.output_paths.first().and_then(|p| std::fs::read(p).ok()) {
-                    contents.push(ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(bytes), "image/png"));
+                if let Some(bytes) = result
+                    .output_paths
+                    .first()
+                    .and_then(|p| std::fs::read(p).ok())
+                {
+                    contents.push(ContentBlock::image(
+                        base64::engine::general_purpose::STANDARD.encode(bytes),
+                        "image/png",
+                    ));
                 }
             }
             CallToolResult::success(contents)
@@ -140,12 +175,21 @@ pub async fn handle_render_frame(manager: &JobManager, params: RenderFrameParams
     }
 }
 
-pub async fn handle_start_render_job(manager: &JobManager, params: StartRenderJobParams) -> CallToolResult {
-    let backend = match parse_opt::<RenderBackend>(params.backend.as_deref(), "Use cpu-swiftshader, gpu-vulkan, gpu-egl, gpu-d3d11, or gpu-metal.") {
+pub async fn handle_start_render_job(
+    manager: &JobManager,
+    params: StartRenderJobParams,
+) -> CallToolResult {
+    let backend = match parse_opt::<RenderBackend>(
+        params.backend.as_deref(),
+        "Use cpu-swiftshader, gpu-vulkan, gpu-egl, gpu-d3d11, or gpu-metal.",
+    ) {
         Ok(b) => b,
         Err(res) => return res,
     };
-    let preset = match parse_opt::<EncoderPreset>(params.preset.as_deref(), "Use ultrafast, superfast, veryfast, faster, fast, medium, or slow.") {
+    let preset = match parse_opt::<EncoderPreset>(
+        params.preset.as_deref(),
+        "Use ultrafast, superfast, veryfast, faster, fast, medium, or slow.",
+    ) {
         Ok(p) => p,
         Err(res) => return res,
     };
@@ -160,13 +204,20 @@ pub async fn handle_start_render_job(manager: &JobManager, params: StartRenderJo
         output_path: params.output_path,
         audio_path: params.audio_path,
         workers: params.workers.unwrap_or_else(default_workers),
-        encoding: EncodingConfig { crf: params.crf.unwrap_or(18), preset },
+        encoding: EncodingConfig {
+            crf: params.crf.unwrap_or(18),
+            preset,
+        },
         frame_timeout_ms: params.frame_timeout_ms.unwrap_or(30_000),
         overwrite: params.overwrite.unwrap_or(false),
     };
 
     match manager.start_render_job(job).await {
-        Ok(s) => json_tool_result(&StartJobResponse { job_id: s.job_id, status: s.status, poll_after_ms: s.poll_after_ms }),
+        Ok(s) => json_tool_result(&StartJobResponse {
+            job_id: s.job_id,
+            status: s.status,
+            poll_after_ms: s.poll_after_ms,
+        }),
         Err(err) => error_tool_result(&err),
     }
 }

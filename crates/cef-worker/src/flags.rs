@@ -18,7 +18,10 @@ pub enum BridgeMode {
 }
 
 #[derive(Debug, Clone, Parser)]
-#[command(name = "cef-rs-worker", about = "Internal CEF OSR multi-tab rendering worker")]
+#[command(
+    name = "cef-rs-worker",
+    about = "Internal CEF OSR multi-tab rendering worker"
+)]
 pub struct WorkerArgs {
     #[arg(long, value_enum)]
     pub mode: WorkerMode,
@@ -82,7 +85,9 @@ impl WorkerArgs {
 
 /// Computes Chromium/CEF switches for the backend. Guardrail #1: NEVER emits `--disable-gpu`.
 /// Includes safe headless memory-trimming switches to keep shared multi-tab PSS compact.
-pub fn chromium_switches_for_backend(backend: RenderBackend) -> Vec<(&'static str, Option<&'static str>)> {
+pub fn chromium_switches_for_backend(
+    backend: RenderBackend,
+) -> Vec<(&'static str, Option<&'static str>)> {
     let mut switches = vec![
         ("disable-dev-shm-usage", None),
         ("autoplay-policy", Some("no-user-gesture-required")),
@@ -117,7 +122,10 @@ pub fn chromium_switches_for_backend(backend: RenderBackend) -> Vec<(&'static st
     }
 
     #[cfg(target_os = "linux")]
-    if matches!(backend, RenderBackend::CpuSwiftShader | RenderBackend::GpuVulkan | RenderBackend::GpuEgl) {
+    if matches!(
+        backend,
+        RenderBackend::CpuSwiftShader | RenderBackend::GpuVulkan | RenderBackend::GpuEgl
+    ) {
         switches.push(("ozone-platform", Some("headless")));
     }
 
@@ -140,16 +148,29 @@ mod tests {
         ];
         for backend in all {
             let sw = chromium_switches_for_backend(backend);
-            assert!(!sw.iter().any(|(k, _)| *k == "disable-gpu"), "{backend:?} emitted forbidden --disable-gpu");
-            assert!(sw.iter().any(|(k, v)| *k == "use-gl" && *v == Some("angle")), "{backend:?} missing --use-gl=angle");
-            assert!(sw.iter().any(|(k, v)| *k == "use-angle" && v.is_some()), "{backend:?} missing --use-angle");
+            assert!(
+                !sw.iter().any(|(k, _)| *k == "disable-gpu"),
+                "{backend:?} emitted forbidden --disable-gpu"
+            );
+            assert!(
+                sw.iter()
+                    .any(|(k, v)| *k == "use-gl" && *v == Some("angle")),
+                "{backend:?} missing --use-gl=angle"
+            );
+            assert!(
+                sw.iter().any(|(k, v)| *k == "use-angle" && v.is_some()),
+                "{backend:?} missing --use-angle"
+            );
             for trim in [
                 "disable-gpu-shader-disk-cache",
                 "disable-extensions",
                 "disable-component-update",
                 "disable-background-networking",
             ] {
-                assert!(sw.iter().any(|(k, _)| *k == trim), "{backend:?} missing --{trim}");
+                assert!(
+                    sw.iter().any(|(k, _)| *k == trim),
+                    "{backend:?} missing --{trim}"
+                );
             }
             if backend.is_gpu() {
                 assert!(sw.iter().any(|(k, _)| *k == "ignore-gpu-blocklist"));
@@ -160,7 +181,9 @@ mod tests {
                 assert!(!sw.iter().any(|(k, _)| *k == "ignore-gpu-blocklist"));
             }
             if backend == RenderBackend::GpuVulkan {
-                assert!(sw.iter().any(|(k, v)| *k == "enable-features" && *v == Some("Vulkan")));
+                assert!(sw
+                    .iter()
+                    .any(|(k, v)| *k == "enable-features" && *v == Some("Vulkan")));
             }
         }
     }

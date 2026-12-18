@@ -3,8 +3,8 @@ use crate::stepper::PumpSignal;
 use cef::{
     rc::Rc, wrap_app, wrap_browser_process_handler, wrap_render_process_handler, App, Browser,
     BrowserProcessHandler, CefString, CommandLine, Frame, ImplApp, ImplBrowserProcessHandler,
-    ImplCommandLine, ImplFrame, ImplRenderProcessHandler, RenderProcessHandler, V8Context,
-    WrapApp, WrapBrowserProcessHandler, WrapRenderProcessHandler,
+    ImplCommandLine, ImplFrame, ImplRenderProcessHandler, RenderProcessHandler, V8Context, WrapApp,
+    WrapBrowserProcessHandler, WrapRenderProcessHandler,
 };
 use cef_rs_core::RenderBackend;
 use std::sync::Arc;

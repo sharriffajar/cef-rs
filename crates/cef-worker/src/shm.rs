@@ -20,7 +20,9 @@ impl WorkerShm {
         if fd < 0 || slot_count == 0 || width == 0 || height == 0 {
             return Err(StructuredError::new(
                 ErrorCode::InvalidArguments,
-                format!("Invalid worker shm args: fd={fd}, slot_count={slot_count}, {width}x{height}."),
+                format!(
+                    "Invalid worker shm args: fd={fd}, slot_count={slot_count}, {width}x{height}."
+                ),
                 "Launch cef-rs-worker via cef-rs-renderer.",
                 false,
             ));
@@ -50,7 +52,10 @@ impl WorkerShm {
         if unsafe { libc::fstat(fd, &mut st) } != 0 {
             return Err(StructuredError::new(
                 ErrorCode::InternalError,
-                format!("fstat(shm_fd={fd}) failed: {}", std::io::Error::last_os_error()),
+                format!(
+                    "fstat(shm_fd={fd}) failed: {}",
+                    std::io::Error::last_os_error()
+                ),
                 "Verify parent mapped --shm-fd cleanly with FD_CLOEXEC cleared.",
                 true,
             ));
@@ -80,7 +85,10 @@ impl WorkerShm {
         if mapped == libc::MAP_FAILED {
             return Err(StructuredError::new(
                 ErrorCode::InternalError,
-                format!("mmap({total_bytes}) on shm_fd={fd} failed: {}", std::io::Error::last_os_error()),
+                format!(
+                    "mmap({total_bytes}) on shm_fd={fd} failed: {}",
+                    std::io::Error::last_os_error()
+                ),
                 "Verify virtual address space and memory limits.",
                 true,
             ));
@@ -108,7 +116,10 @@ impl WorkerShm {
         if slot_id >= self.slot_count {
             return Err(StructuredError::new(
                 ErrorCode::InternalError,
-                format!("Assigned slot_id {slot_id} out of range (slot_count={}).", self.slot_count),
+                format!(
+                    "Assigned slot_id {slot_id} out of range (slot_count={}).",
+                    self.slot_count
+                ),
                 "Internal IPC slot index mismatch.",
                 false,
             ));
@@ -127,7 +138,11 @@ impl WorkerShm {
         }
         let offset = slot_id * self.slot_bytes;
         unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.as_ptr().add(offset), self.slot_bytes);
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                self.ptr.as_ptr().add(offset),
+                self.slot_bytes,
+            );
         }
         Ok(())
     }
@@ -154,7 +169,11 @@ mod tests {
     fn worker_shm_fstat_rejects_undersized_memfd_and_writes_valid_slots() {
         let name = CString::new("cef-rs-test-shm").unwrap();
         let fd = unsafe {
-            libc::syscall(libc::SYS_memfd_create, name.as_ptr(), libc::MFD_CLOEXEC as libc::c_uint) as i32
+            libc::syscall(
+                libc::SYS_memfd_create,
+                name.as_ptr(),
+                libc::MFD_CLOEXEC as libc::c_uint,
+            ) as i32
         };
         assert!(fd >= 0);
 

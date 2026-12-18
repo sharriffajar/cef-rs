@@ -193,7 +193,9 @@ impl FfmpegPipe {
         ]);
 
         if cfg.audio_path.is_some() {
-            cmd.args(["-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k"]);
+            cmd.args([
+                "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k",
+            ]);
         } else {
             cmd.arg("-an");
         }
@@ -229,7 +231,8 @@ impl FfmpegPipe {
         })?;
         let stderr = child.stderr.take();
         let stderr_thread = std::thread::spawn(move || drain_bounded_stderr(stderr));
-        let buf_cap = ((cfg.width as usize) * (cfg.height as usize) * 4).clamp(64 * 1024, 8 * 1024 * 1024);
+        let buf_cap =
+            ((cfg.width as usize) * (cfg.height as usize) * 4).clamp(64 * 1024, 8 * 1024 * 1024);
 
         Ok(Self {
             width: cfg.width,
@@ -251,8 +254,11 @@ impl FfmpegPipe {
     }
 
     pub fn finish_pipe(mut self) -> RenderResult<()> {
+        let mut flush_error = None;
         if let Some(mut writer) = self.stdin.take() {
-            let _ = writer.flush();
+            if let Err(err) = writer.flush() {
+                flush_error = Some(err);
+            }
             drop(writer);
         }
         let status = self.child.wait().map_err(|err| {
@@ -277,6 +283,16 @@ impl FfmpegPipe {
                 format!("FFmpeg exited with status {status}: {}", stderr_log.trim()),
                 "Verify ffmpeg has libx264/h264_nvenc and AAC enabled and sufficient disk space.",
                 false,
+                None,
+            ));
+        }
+        if let Some(err) = flush_error {
+            let _ = std::fs::remove_file(&self.tmp_output_path);
+            return Err(enc_err(
+                ErrorCode::EncoderFailed,
+                format!("Failed flushing buffered frames to ffmpeg stdin: {err}: {}", stderr_log.trim()),
+                "FFmpeg stopped accepting frames before the stream ended; verify encoder health and disk space.",
+                true,
                 None,
             ));
         }
@@ -309,7 +325,13 @@ impl FfmpegPipe {
 }
 
 impl FrameSink for FfmpegPipe {
-    fn write_frame(&mut self, frame_index: u32, data: &[u8], width: u32, height: u32) -> RenderResult<()> {
+    fn write_frame(
+        &mut self,
+        frame_index: u32,
+        data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> RenderResult<()> {
         let expected = (self.width as usize) * (self.height as usize) * 4;
         if width != self.width || height != self.height || data.len() != expected {
             return Err(enc_err(

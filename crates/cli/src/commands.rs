@@ -33,10 +33,13 @@ pub enum ProgressFormat {
 
 #[derive(Debug, Clone, Args)]
 pub struct SecurityFlags {
+    /// Explicitly allow an HTTP(S) origin (repeatable; loopback also requires this).
     #[arg(long = "allow-origin")]
     pub allow_origins: Vec<String>,
+    /// Allow file:// scene URLs whose canonical paths stay inside this directory.
     #[arg(long)]
     pub allow_file_root: Option<PathBuf>,
+    /// Confine output and audio input paths to this directory (recommended for MCP).
     #[arg(long)]
     pub allowed_dir: Option<PathBuf>,
     #[arg(long)]
@@ -151,14 +154,20 @@ fn emit_err(as_json: bool, err: &StructuredError) -> u8 {
     if as_json {
         println!("{}", json!({ "ok": false, "error": err }));
     } else {
-        eprintln!("Error [{:?}]: {}\nHint: {}", err.code, err.message, err.hint);
+        eprintln!(
+            "Error [{:?}]: {}\nHint: {}",
+            err.code, err.message, err.hint
+        );
     }
     err.exit_code
 }
 
 pub fn dispatch(cli: Cli) -> u8 {
     match cli.command {
-        Commands::Doctor { cef_dir, json: as_json } => {
+        Commands::Doctor {
+            cef_dir,
+            json: as_json,
+        } => {
             let (report, maybe_err) = run_doctor(cef_dir.as_deref());
             match maybe_err {
                 None => emit_ok(
@@ -184,13 +193,33 @@ pub fn dispatch(cli: Cli) -> u8 {
             }
         }
         Commands::RenderFrame {
-            url, frames, width, height, fps, output, total_frames, backend,
-            frame_timeout_ms, overwrite, no_bridge, security, json: as_json,
+            url,
+            frames,
+            width,
+            height,
+            fps,
+            output,
+            total_frames,
+            backend,
+            frame_timeout_ms,
+            overwrite,
+            no_bridge,
+            security,
+            json: as_json,
         } => {
             let ctx = security.into_runtime_context();
             let job = PreviewJob {
-                url, frames, width, height, fps, total_frames, backend,
-                output_path: output, frame_timeout_ms, overwrite, no_bridge,
+                url,
+                frames,
+                width,
+                height,
+                fps,
+                total_frames,
+                backend,
+                output_path: output,
+                frame_timeout_ms,
+                overwrite,
+                no_bridge,
             };
             match run_preview_job(&ctx, &job, CancellationHandle::new()) {
                 Ok(res) => emit_ok(
@@ -200,23 +229,48 @@ pub fn dispatch(cli: Cli) -> u8 {
                         "Rendered {} preview frame(s) in {}ms -> {}",
                         res.frames.len(),
                         res.render_ms,
-                        res.output_paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+                        res.output_paths
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ),
                 ),
                 Err(err) => emit_err(as_json, &err),
             }
         }
         Commands::Render {
-            url, width, height, fps, total_frames, output, audio, workers, backend,
-            crf, preset, frame_timeout_ms, progress_format, overwrite, security, json: as_json,
+            url,
+            width,
+            height,
+            fps,
+            total_frames,
+            output,
+            audio,
+            workers,
+            backend,
+            crf,
+            preset,
+            frame_timeout_ms,
+            progress_format,
+            overwrite,
+            security,
+            json: as_json,
         } => {
             let ctx = security.into_runtime_context();
             let job = RenderJob {
-                url, width, height, fps, total_frames, backend,
-                output_path: output, audio_path: audio,
+                url,
+                width,
+                height,
+                fps,
+                total_frames,
+                backend,
+                output_path: output,
+                audio_path: audio,
                 workers: workers.unwrap_or_else(default_workers),
                 encoding: EncodingConfig { crf, preset },
-                frame_timeout_ms, overwrite,
+                frame_timeout_ms,
+                overwrite,
             };
             let progress_cb: Option<ProgressCallback> = match progress_format {
                 ProgressFormat::None => None,
@@ -226,23 +280,47 @@ pub fn dispatch(cli: Cli) -> u8 {
                     }
                 })),
                 ProgressFormat::Text => Some(Arc::new(|ev: ProgressEvent| {
-                    let fps_s = ev.fps.map_or_else(|| "-- fps".to_string(), |f| format!("{f:.1} fps"));
-                    let eta_s = ev.eta_sec.map_or_else(|| "ETA --".to_string(), |e| format!("ETA {e:.1}s"));
-                    eprintln!("[{:?}] {}/{} frames | workers={} | {} | {}", ev.event, ev.completed_frames, ev.total_frames, ev.active_workers, fps_s, eta_s);
+                    let fps_s = ev
+                        .fps
+                        .map_or_else(|| "-- fps".to_string(), |f| format!("{f:.1} fps"));
+                    let eta_s = ev
+                        .eta_sec
+                        .map_or_else(|| "ETA --".to_string(), |e| format!("ETA {e:.1}s"));
+                    eprintln!(
+                        "[{:?}] {}/{} frames | workers={} | {} | {}",
+                        ev.event,
+                        ev.completed_frames,
+                        ev.total_frames,
+                        ev.active_workers,
+                        fps_s,
+                        eta_s
+                    );
                 })),
             };
             match run_render_job(&ctx, &job, CancellationHandle::new(), progress_cb) {
                 Ok(s) => emit_ok(
                     as_json,
                     &s,
-                    &format!("Rendered {} frames in {}ms using {} worker(s) -> {}", s.total_frames, s.elapsed_ms, s.workers_used, s.output_path.display()),
+                    &format!(
+                        "Rendered {} frames in {}ms using {} worker(s) -> {}",
+                        s.total_frames,
+                        s.elapsed_ms,
+                        s.workers_used,
+                        s.output_path.display()
+                    ),
                 ),
                 Err(err) => emit_err(as_json, &err),
             }
         }
-        Commands::Mcp { security, max_concurrent_jobs } => {
+        Commands::Mcp {
+            security,
+            max_concurrent_jobs,
+        } => {
             let ctx = security.into_runtime_context();
-            let Ok(rt) = tokio::runtime::Builder::new_multi_thread().enable_all().build() else {
+            let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            else {
                 eprintln!("Failed to initialize async runtime for MCP server");
                 return ErrorCode::InternalError.exit_code();
             };

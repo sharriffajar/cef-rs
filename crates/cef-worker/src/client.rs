@@ -55,7 +55,11 @@ pub fn dispatch_action(
 ) {
     match action {
         StepperAction::None => {}
-        StepperAction::SeekFrame { frame, fps, total_frames } => {
+        StepperAction::SeekFrame {
+            frame,
+            fps,
+            total_frames,
+        } => {
             if let Some(main_frame) = browser.and_then(|b| b.main_frame()) {
                 let total = total_frames.map_or_else(|| "null".to_string(), |t| t.to_string());
                 let js = format!("window.__RENDER_BRIDGE__ && window.__RENDER_BRIDGE__.seekFrame({frame}, {fps}, {total});");

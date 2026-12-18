@@ -18,11 +18,7 @@ enum FdTarget {
     Other(i32),
 }
 
-fn simulate_ops(
-    table: &mut HashMap<i32, (FdTarget, bool)>,
-    ops: &[MultiFdOp],
-    context: &str,
-) {
+fn simulate_ops(table: &mut HashMap<i32, (FdTarget, bool)>, ops: &[MultiFdOp], context: &str) {
     let mut temps = [-1i32; 8];
     for &op in ops {
         match op {
@@ -46,9 +42,9 @@ fn simulate_ops(
             }
             MultiFdOp::Dup2FromTemp { slot, to } => {
                 let from = temps[slot];
-                let (target, _) = *table
-                    .get(&from)
-                    .unwrap_or_else(|| panic!("EBADF on Dup2FromTemp(slot={slot}, fd={from} -> {to}) [{context}]"));
+                let (target, _) = *table.get(&from).unwrap_or_else(|| {
+                    panic!("EBADF on Dup2FromTemp(slot={slot}, fd={from} -> {to}) [{context}]")
+                });
                 table.insert(to, (target, false));
             }
             MultiFdOp::ClearCloexec(fd) => {
@@ -111,7 +107,9 @@ fn proof_plan_child_fd_ops_multi_exhaustive_3fd_collisions() {
                         table.insert(libc::STDOUT_FILENO, (FdTarget::Stdout, false));
                         table.insert(libc::STDERR_FILENO, (FdTarget::Stderr, false));
                         for target in [PROGRESS_TARGET_FD, CMD_TARGET_FD, SHM_TARGET_FD, 6] {
-                            table.entry(target).or_insert((FdTarget::Other(target), true));
+                            table
+                                .entry(target)
+                                .or_insert((FdTarget::Other(target), true));
                         }
                         table.insert(prog_r, (FdTarget::ProgRead, true));
                         table.insert(prog_w, (FdTarget::ProgWrite, false));
@@ -126,20 +124,52 @@ fn proof_plan_child_fd_ops_multi_exhaustive_3fd_collisions() {
                         ];
                         let close_fds = [prog_r, cmd_w];
                         let ops = plan_child_fd_ops_multi(&mappings, &close_fds);
-                        let ctx = format!("pr={prog_r}, pw={prog_w}, cr={cmd_r}, cw={cmd_w}, shm={shm}");
+                        let ctx =
+                            format!("pr={prog_r}, pw={prog_w}, cr={cmd_r}, cw={cmd_w}, shm={shm}");
                         simulate_ops(&mut table, &ops, &ctx);
 
-                        assert_eq!(table.get(&libc::STDOUT_FILENO), Some(&(FdTarget::Stderr, false)), "{ctx}");
-                        assert_eq!(table.get(&libc::STDERR_FILENO), Some(&(FdTarget::Stderr, false)), "{ctx}");
-                        assert_eq!(table.get(&PROGRESS_TARGET_FD), Some(&(FdTarget::ProgWrite, false)), "{ctx}");
-                        assert_eq!(table.get(&CMD_TARGET_FD), Some(&(FdTarget::CmdRead, false)), "{ctx}");
-                        assert_eq!(table.get(&SHM_TARGET_FD), Some(&(FdTarget::Shm, false)), "{ctx}");
+                        assert_eq!(
+                            table.get(&libc::STDOUT_FILENO),
+                            Some(&(FdTarget::Stderr, false)),
+                            "{ctx}"
+                        );
+                        assert_eq!(
+                            table.get(&libc::STDERR_FILENO),
+                            Some(&(FdTarget::Stderr, false)),
+                            "{ctx}"
+                        );
+                        assert_eq!(
+                            table.get(&PROGRESS_TARGET_FD),
+                            Some(&(FdTarget::ProgWrite, false)),
+                            "{ctx}"
+                        );
+                        assert_eq!(
+                            table.get(&CMD_TARGET_FD),
+                            Some(&(FdTarget::CmdRead, false)),
+                            "{ctx}"
+                        );
+                        assert_eq!(
+                            table.get(&SHM_TARGET_FD),
+                            Some(&(FdTarget::Shm, false)),
+                            "{ctx}"
+                        );
 
-                        assert!(!table.values().any(|(t, _)| *t == FdTarget::ProgRead), "ProgRead leaked [{ctx}]");
-                        assert!(!table.values().any(|(t, _)| *t == FdTarget::CmdWrite), "CmdWrite leaked [{ctx}]");
+                        assert!(
+                            !table.values().any(|(t, _)| *t == FdTarget::ProgRead),
+                            "ProgRead leaked [{ctx}]"
+                        );
+                        assert!(
+                            !table.values().any(|(t, _)| *t == FdTarget::CmdWrite),
+                            "CmdWrite leaked [{ctx}]"
+                        );
 
-                        let count_of = |kind: FdTarget| table.values().filter(|(t, _)| *t == kind).count();
-                        assert_eq!(count_of(FdTarget::ProgWrite), 1, "ProgWrite dup leaked [{ctx}]");
+                        let count_of =
+                            |kind: FdTarget| table.values().filter(|(t, _)| *t == kind).count();
+                        assert_eq!(
+                            count_of(FdTarget::ProgWrite),
+                            1,
+                            "ProgWrite dup leaked [{ctx}]"
+                        );
                         assert_eq!(count_of(FdTarget::CmdRead), 1, "CmdRead dup leaked [{ctx}]");
                         assert_eq!(count_of(FdTarget::Shm), 1, "Shm dup leaked [{ctx}]");
 
@@ -150,17 +180,34 @@ fn proof_plan_child_fd_ops_multi_exhaustive_3fd_collisions() {
         }
     }
 
-    assert!(verified_states > 6_000, "expected >6000 exhaustive 3-FD collision states, got {verified_states}");
+    assert!(
+        verified_states > 6_000,
+        "expected >6000 exhaustive 3-FD collision states, got {verified_states}"
+    );
 }
 
 /// Proof: `ShmPool` checked multiplication overflow guard + memfd read/write visibility & slot lifecycle.
 #[test]
 fn prop_shm_pool_checked_overflow_and_slot_visibility() {
     // Overflow & zero guards.
-    assert_eq!(checked_pool_layout(0, 1920, 1080).unwrap_err().code, ErrorCode::InvalidArguments);
-    assert_eq!(checked_pool_layout(4, 0, 1080).unwrap_err().code, ErrorCode::InvalidArguments);
-    assert_eq!(checked_pool_layout(usize::MAX, 1920, 1080).unwrap_err().code, ErrorCode::InvalidArguments);
-    assert_eq!(checked_pool_layout(2, u32::MAX, u32::MAX).unwrap_err().code, ErrorCode::InvalidArguments);
+    assert_eq!(
+        checked_pool_layout(0, 1920, 1080).unwrap_err().code,
+        ErrorCode::InvalidArguments
+    );
+    assert_eq!(
+        checked_pool_layout(4, 0, 1080).unwrap_err().code,
+        ErrorCode::InvalidArguments
+    );
+    assert_eq!(
+        checked_pool_layout(usize::MAX, 1920, 1080)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArguments
+    );
+    assert_eq!(
+        checked_pool_layout(2, u32::MAX, u32::MAX).unwrap_err().code,
+        ErrorCode::InvalidArguments
+    );
 
     // Live Linux memfd allocation, acquire/release cycle, and shared read/write visibility.
     #[cfg(target_os = "linux")]

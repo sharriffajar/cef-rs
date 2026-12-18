@@ -78,11 +78,17 @@ fn prop_frame_dispatcher_slow_tab_skew_and_window_saturation() {
             }
             for tab_id in finished_tabs {
                 let (frame, slot_id, _) = running.remove(&tab_id).unwrap();
-                assert!(reorder.insert(frame, slot_id).is_none(), "duplicate frame {frame}");
+                assert!(
+                    reorder.insert(frame, slot_id).is_none(),
+                    "duplicate frame {frame}"
+                );
                 idle_tabs.push_back(tab_id);
             }
 
-            assert!(reorder.len() <= window_size, "reorder exceeded window_size after completion");
+            assert!(
+                reorder.len() <= window_size,
+                "reorder exceeded window_size after completion"
+            );
 
             // Drain contiguous ordered frames from reorder buffer.
             while let Some(slot_id) = reorder.remove(&disp.next_encode) {
@@ -124,16 +130,26 @@ fn prop_preview_path_expansion_injective_and_rejects_duplicates() {
             let paths = expand_preview_paths(tpl, &frames);
             assert_eq!(paths.len(), frames.len());
             let unique: HashSet<&PathBuf> = paths.iter().collect();
-            assert_eq!(unique.len(), frames.len(), "collision for template {tpl:?} frames={frames:?}");
+            assert_eq!(
+                unique.len(),
+                frames.len(),
+                "collision for template {tpl:?} frames={frames:?}"
+            );
             for p in &paths {
-                assert!(!p.to_string_lossy().contains("{frame}"), "unexpanded placeholder in {p:?}");
+                assert!(
+                    !p.to_string_lossy().contains("{frame}"),
+                    "unexpanded placeholder in {p:?}"
+                );
             }
         }
     }
 
     // Counterexample #4 regression: duplicate frame indices must be rejected by PreviewJob::validate.
     let dir = tempdir().unwrap();
-    let policy = SecurityPolicy::default();
+    let policy = SecurityPolicy {
+        allow_origins: vec!["http://127.0.0.1:3000".into()],
+        ..Default::default()
+    };
     let dup_job = PreviewJob {
         url: "http://127.0.0.1:3000".into(),
         frames: vec![5, 5],
@@ -147,7 +163,10 @@ fn prop_preview_path_expansion_injective_and_rejects_duplicates() {
         overwrite: true,
         no_bridge: false,
     };
-    assert_eq!(dup_job.validate(&policy).unwrap_err().code, ErrorCode::InvalidArguments);
+    assert_eq!(
+        dup_job.validate(&policy).unwrap_err().code,
+        ErrorCode::InvalidArguments
+    );
 }
 
 /// Proof 3 (Bug #6 + Counterexample #1): Unconditional cloud metadata & SSRF denial across
@@ -188,21 +207,21 @@ fn prop_security_policy_unconditionally_blocks_metadata_and_ssrf() {
         allowed_dir: None,
     };
     for url in &adversarial_urls {
-        let err = permissive_policy.validate_url(url).expect_err(&format!("metadata URL bypassed policy: {url}"));
+        let err = permissive_policy
+            .validate_url(url)
+            .expect_err(&format!("metadata URL bypassed policy: {url}"));
         assert_eq!(err.code, ErrorCode::SecurityPolicyDenied, "url={url}");
     }
 
     let default_policy = SecurityPolicy::default();
-    for ok_url in [
+    assert!(default_policy
+        .validate_url("data:text/html,<h1>ok</h1>")
+        .is_ok());
+    for denied_url in [
         "http://127.0.0.1:3000/scene",
         "http://localhost:8080/",
         "http://localhost.:8080/",
         "http://[::1]:5173/",
-        "data:text/html,<h1>ok</h1>",
-    ] {
-        assert!(default_policy.validate_url(ok_url).is_ok(), "expected allowed: {ok_url}");
-    }
-    for denied_url in [
         "http://0.0.0.0:3000/",
         "http://10.0.0.1/",
         "http://192.168.1.10/",
@@ -217,13 +236,43 @@ fn prop_security_policy_unconditionally_blocks_metadata_and_ssrf() {
         );
     }
 
-    let origin_policy = SecurityPolicy {
-        allow_origins: vec!["http://example.com".into(), "https://cdn.example.org".into()],
+    let loopback_policy = SecurityPolicy {
+        allow_origins: vec![
+            "http://127.0.0.1:3000".into(),
+            "http://localhost:8080".into(),
+            "http://[::1]:5173".into(),
+        ],
         ..Default::default()
     };
-    assert!(origin_policy.validate_url("http://example.com:80/a").is_ok());
-    assert!(origin_policy.validate_url("https://cdn.example.org:443/b").is_ok());
-    assert!(origin_policy.validate_url("http://example.com:8080/a").is_err());
+    for ok_url in [
+        "http://127.0.0.1:3000/scene",
+        "http://localhost:8080/",
+        "http://localhost.:8080/",
+        "http://[::1]:5173/",
+        "data:text/html,<h1>ok</h1>",
+    ] {
+        assert!(
+            loopback_policy.validate_url(ok_url).is_ok(),
+            "expected allowed: {ok_url}"
+        );
+    }
+
+    let origin_policy = SecurityPolicy {
+        allow_origins: vec![
+            "http://example.com".into(),
+            "https://cdn.example.org".into(),
+        ],
+        ..Default::default()
+    };
+    assert!(origin_policy
+        .validate_url("http://example.com:80/a")
+        .is_ok());
+    assert!(origin_policy
+        .validate_url("https://cdn.example.org:443/b")
+        .is_ok());
+    assert!(origin_policy
+        .validate_url("http://example.com:8080/a")
+        .is_err());
 }
 
 /// Proof 4: `SecurityPolicy` blocks `..` traversal and symlink escapes outside `--allowed-dir` and `--allow-file-root`.
@@ -244,13 +293,19 @@ fn prop_security_policy_blocks_traversal_and_symlink_escapes() {
             allowed_dir: Some(workspace.path().to_path_buf()),
         };
         let url = format!("file://{}", link.display());
-        assert_eq!(policy.validate_url(&url).unwrap_err().code, ErrorCode::SecurityPolicyDenied);
+        assert_eq!(
+            policy.validate_url(&url).unwrap_err().code,
+            ErrorCode::SecurityPolicyDenied
+        );
         assert_eq!(
             policy.validate_existing_input_path(&link).unwrap_err().code,
             ErrorCode::SecurityPolicyDenied
         );
         assert_eq!(
-            policy.validate_output_path(&workspace.path().join("../escape.mp4")).unwrap_err().code,
+            policy
+                .validate_output_path(&workspace.path().join("../escape.mp4"))
+                .unwrap_err()
+                .code,
             ErrorCode::SecurityPolicyDenied
         );
     }
@@ -261,17 +316,32 @@ fn prop_security_policy_blocks_traversal_and_symlink_escapes() {
 fn prop_worker_ipc_ndjson_single_line_lossless_roundtrip() {
     let mut rng = Rng(0xABCD_EF01_2345_6789);
     let codes = [
-        ErrorCode::InternalError, ErrorCode::CefNotFound, ErrorCode::FfmpegNotFound,
-        ErrorCode::MissingSharedLibs, ErrorCode::PageLoadFailed, ErrorCode::BridgeNotReady,
-        ErrorCode::JsRuntimeError, ErrorCode::FrameTimeout, ErrorCode::EncoderFailed,
-        ErrorCode::ConcatFailed, ErrorCode::InvalidArguments, ErrorCode::SecurityPolicyDenied,
-        ErrorCode::JobCapacityExceeded, ErrorCode::JobNotFound, ErrorCode::JobCancelled,
+        ErrorCode::InternalError,
+        ErrorCode::CefNotFound,
+        ErrorCode::FfmpegNotFound,
+        ErrorCode::MissingSharedLibs,
+        ErrorCode::PageLoadFailed,
+        ErrorCode::BridgeNotReady,
+        ErrorCode::JsRuntimeError,
+        ErrorCode::FrameTimeout,
+        ErrorCode::EncoderFailed,
+        ErrorCode::ConcatFailed,
+        ErrorCode::InvalidArguments,
+        ErrorCode::SecurityPolicyDenied,
+        ErrorCode::JobCapacityExceeded,
+        ErrorCode::JobNotFound,
+        ErrorCode::JobCancelled,
     ];
 
-    for i in 0..350 {
+    for i in 0..350usize {
         let msg = match i % 7 {
-            0 => WorkerMessage::WorkerReady { tabs: rng.range(1, 16) as usize },
-            1 => WorkerMessage::TabReady { tab_id: rng.range(0, 16) as usize },
+            0 => WorkerMessage::WorkerReady {
+                tabs: rng.range(1, 16) as usize,
+                protocol_version: cef_rs_core::WORKER_PROTOCOL_VERSION,
+            },
+            1 => WorkerMessage::TabReady {
+                tab_id: rng.range(0, 16) as usize,
+            },
             2 => WorkerMessage::FrameReady {
                 tab_id: rng.range(0, 16) as usize,
                 frame: rng.range(0, 1_000_000) as u32,
@@ -301,7 +371,7 @@ fn prop_worker_ipc_ndjson_single_line_lossless_roundtrip() {
                         code,
                         format!("line1\nline2\r\"quoted\" \u{1F680} #{i}"),
                         "hint\nwith\nnewlines",
-                        i % 2 == 0,
+                        i.is_multiple_of(2),
                     )
                     .with_failed_frame(Some(i as u32))
                     .with_js_console_errors(vec!["err\nwith\nnewline".into()]),
@@ -310,14 +380,20 @@ fn prop_worker_ipc_ndjson_single_line_lossless_roundtrip() {
         };
 
         let wire = serde_json::to_string(&msg).unwrap();
-        assert!(!wire.contains('\n') && !wire.contains('\r'), "NDJSON violation: {wire}");
+        assert!(
+            !wire.contains('\n') && !wire.contains('\r'),
+            "NDJSON violation: {wire}"
+        );
         let decoded: WorkerMessage = serde_json::from_str(&wire).unwrap();
-        assert_eq!(serde_json::to_value(&decoded).unwrap(), serde_json::to_value(&msg).unwrap());
+        assert_eq!(
+            serde_json::to_value(&decoded).unwrap(),
+            serde_json::to_value(&msg).unwrap()
+        );
         if let WorkerMessage::Error(err) | WorkerMessage::TabError { error: err, .. } = decoded {
             assert_eq!(err.exit_code, err.code.exit_code());
         }
 
-        let cmd = if i % 2 == 0 {
+        let cmd = if i.is_multiple_of(2) {
             WorkerCommand::AssignFrame {
                 tab_id: rng.range(0, 16) as usize,
                 frame: rng.range(0, 1_000_000) as u32,
@@ -328,7 +404,10 @@ fn prop_worker_ipc_ndjson_single_line_lossless_roundtrip() {
         };
         let cmd_wire = serde_json::to_string(&cmd).unwrap();
         assert!(!cmd_wire.contains('\n') && !cmd_wire.contains('\r'));
-        assert_eq!(serde_json::from_str::<WorkerCommand>(&cmd_wire).unwrap(), cmd);
+        assert_eq!(
+            serde_json::from_str::<WorkerCommand>(&cmd_wire).unwrap(),
+            cmd
+        );
     }
 }
 
@@ -336,7 +415,10 @@ fn prop_worker_ipc_ndjson_single_line_lossless_roundtrip() {
 #[test]
 fn prop_validated_dimensions_are_even_and_never_overflow_bgra_u32() {
     let dir = tempdir().unwrap();
-    let policy = SecurityPolicy::default();
+    let policy = SecurityPolicy {
+        allow_origins: vec!["http://127.0.0.1:3000".into()],
+        ..Default::default()
+    };
     let mut rng = Rng(0x1357_2468_9ACE_BDF0);
 
     for i in 0..400 {
@@ -357,7 +439,10 @@ fn prop_validated_dimensions_are_even_and_never_overflow_bgra_u32() {
             overwrite: true,
         };
         if job.validate(&policy).is_ok() {
-            assert!(w % 2 == 0 && h % 2 == 0, "accepted odd dimension {w}x{h}");
+            assert!(
+                w.is_multiple_of(2) && h.is_multiple_of(2),
+                "accepted odd dimension {w}x{h}"
+            );
             assert!((16..=7680).contains(&w) && (16..=7680).contains(&h));
             assert!(w.checked_mul(h).and_then(|px| px.checked_mul(4)).is_some());
         }

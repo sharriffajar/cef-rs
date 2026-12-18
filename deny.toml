@@ -17,6 +17,9 @@ allow = [
     "Unicode-3.0",
     "CC0-1.0",
     "BSL-1.0",
+    # Build-script-only dependencies of cef-dll-sys/download-cef:
+    "bzip2-1.0.6",
+    "CDLA-Permissive-2.0",
 ]
 
 [advisories]
