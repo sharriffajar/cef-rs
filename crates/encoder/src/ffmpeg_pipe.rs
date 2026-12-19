@@ -234,66 +234,90 @@ fn run_probe_with_timeout(cmd: &mut Command, timeout: Duration) -> bool {
     }
 }
 
+/// Frame size for active probe. 64x64 is below NVENC's minimum supported dimension; 256x256
+/// satisfies every supported hardware encoder's minimum size.
+pub const HW_PROBE_FRAME_SIZE: &str = "256x256";
+
+/// Pure argument builder for the active 1-frame encode probe (lavfi -> null), kept separate from
+/// process execution so every vendor branch can be unit-tested on any host.
+fn probe_command_args(encoder: HwEncoder, vaapi_device: Option<&Path>) -> Option<Vec<String>> {
+    let mut args = vec![
+        "-nostdin".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+    ];
+    if encoder == HwEncoder::Vaapi {
+        let device = vaapi_device?;
+        args.push("-vaapi_device".into());
+        args.push(device.to_string_lossy().into_owned());
+    }
+    args.extend([
+        "-f".into(),
+        "lavfi".into(),
+        "-i".into(),
+        format!("color=c=black:s={HW_PROBE_FRAME_SIZE}:r=30"),
+        "-frames:v".into(),
+        "1".into(),
+    ]);
+    match encoder {
+        HwEncoder::Nvenc => args.extend([
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+            "-c:v".into(),
+            "h264_nvenc".into(),
+            "-f".into(),
+            "null".into(),
+            "-".into(),
+        ]),
+        HwEncoder::Vaapi => args.extend([
+            "-vf".into(),
+            "format=nv12,hwupload".into(),
+            "-c:v".into(),
+            "h264_vaapi".into(),
+            "-f".into(),
+            "null".into(),
+            "-".into(),
+        ]),
+        HwEncoder::Amf => args.extend([
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+            "-c:v".into(),
+            "h264_amf".into(),
+            "-f".into(),
+            "null".into(),
+            "-".into(),
+        ]),
+        HwEncoder::Qsv => args.extend([
+            "-vf".into(),
+            "format=nv12".into(),
+            "-c:v".into(),
+            "h264_qsv".into(),
+            "-f".into(),
+            "null".into(),
+            "-".into(),
+        ]),
+        HwEncoder::VideoToolbox => args.extend([
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+            "-c:v".into(),
+            "h264_videotoolbox".into(),
+            "-f".into(),
+            "null".into(),
+            "-".into(),
+        ]),
+    }
+    Some(args)
+}
+
 /// Active 1-frame encode probe (lavfi -> null) so a stale `-encoders` listing or broken driver
 /// cannot be mistaken for a usable hardware encoder.
 fn probe_encoder_actively(encoder: HwEncoder, vaapi_device: Option<&Path>) -> bool {
+    let Some(args) = probe_command_args(encoder, vaapi_device) else {
+        return false;
+    };
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
-    if encoder == HwEncoder::Vaapi {
-        let Some(device) = vaapi_device else {
-            return false;
-        };
-        cmd.arg("-vaapi_device").arg(device);
-    }
-    cmd.args([
-        "-f",
-        "lavfi",
-        "-i",
-        "color=c=black:s=64x64:r=30",
-        "-frames:v",
-        "1",
-    ]);
-    match encoder {
-        HwEncoder::Nvenc => {
-            cmd.args([
-                "-pix_fmt",
-                "yuv420p",
-                "-c:v",
-                "h264_nvenc",
-                "-f",
-                "null",
-                "-",
-            ]);
-        }
-        HwEncoder::Vaapi => {
-            cmd.args([
-                "-vf",
-                "format=nv12,hwupload",
-                "-c:v",
-                "h264_vaapi",
-                "-f",
-                "null",
-                "-",
-            ]);
-        }
-        HwEncoder::Amf => {
-            cmd.args(["-pix_fmt", "yuv420p", "-c:v", "h264_amf", "-f", "null", "-"]);
-        }
-        HwEncoder::Qsv => {
-            cmd.args(["-vf", "format=nv12", "-c:v", "h264_qsv", "-f", "null", "-"]);
-        }
-        HwEncoder::VideoToolbox => {
-            cmd.args([
-                "-pix_fmt",
-                "yuv420p",
-                "-c:v",
-                "h264_videotoolbox",
-                "-f",
-                "null",
-                "-",
-            ]);
-        }
-    }
+    cmd.args(args);
     run_probe_with_timeout(&mut cmd, HW_PROBE_TIMEOUT)
 }
 
@@ -1092,5 +1116,37 @@ mod tests {
         let wsl = tempfile::tempdir().unwrap();
         std::fs::write(wsl.path().join("dxg"), b"").unwrap();
         assert!(gpu_device_nodes_present_in(wsl.path()));
+    }
+
+    #[test]
+    fn active_probe_uses_256x256_and_vendor_specific_args() {
+        assert_eq!(HW_PROBE_FRAME_SIZE, "256x256");
+        let size_arg = format!("color=c=black:s={HW_PROBE_FRAME_SIZE}:r=30");
+        for encoder in HwEncoder::ALL {
+            let device = Path::new("/dev/dri/renderD128");
+            let args = probe_command_args(encoder, Some(device)).expect("probe args");
+            assert!(
+                args.iter().any(|arg| arg == &size_arg),
+                "{encoder:?} probe missing {size_arg}: {args:?}"
+            );
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "-c:v" && pair[1] == encoder.ffmpeg_name()),
+                "{encoder:?} probe missing -c:v {}: {args:?}",
+                encoder.ffmpeg_name()
+            );
+            if encoder == HwEncoder::Vaapi {
+                assert!(args
+                    .windows(2)
+                    .any(|pair| pair[0] == "-vaapi_device" && pair[1] == "/dev/dri/renderD128"));
+                assert!(args.iter().any(|arg| arg == "format=nv12,hwupload"));
+            }
+        }
+        assert!(probe_command_args(HwEncoder::Vaapi, None).is_none());
+        let nvenc_args = probe_command_args(HwEncoder::Nvenc, None).unwrap();
+        assert!(nvenc_args
+            .windows(2)
+            .any(|pair| pair[0] == "-c:v" && pair[1] == "h264_nvenc"));
+        assert!(!nvenc_args.iter().any(|arg| arg == "-vaapi_device"));
     }
 }
