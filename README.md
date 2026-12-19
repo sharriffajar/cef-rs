@@ -120,6 +120,32 @@ If `doctor --json` shows `gpu_devices` containing `/dev/dri/renderD*` or `/dev/n
 
 **Native Windows/macOS note:** the FFmpeg encoder command planner covers `h264_amf`/`h264_qsv`/`h264_nvenc` (Windows) and `h264_videotoolbox` (macOS), but the current IPC/shared-memory/process-supervision layer remains Unix/Linux (see the portability audit in the project notes); native `.exe`/`.app` IPC porting is not part of this change.
 
+## Benchmarks
+
+**CPU SwiftShader** — 8 vCPU VPS, 15 GiB RAM, `cpu-swiftshader`, `ORBITAL BLOOM` WebGL2 raymarch 60f @ 30fps (Peak Tree RAM dari cgroup `memory.peak`):
+
+| Configuration | Wall time | Eff. FPS | Peak Tree RAM | Notes |
+|---|---:|---:|---:|---|
+| 720p, `w=1` | 17.78 s | 3.37 | 461 MB | |
+| 720p, `w=2` | 17.73 s | 3.39 | 518 MB | seri dengan `w=1`, RAM lebih tinggi |
+| 1080p, `w=1` | 38.29 s | 1.57 | 787 MB | **sweet spot CPU**; ~6 core / ~618% CPU |
+| 1080p, `w=4` | 40.30 s | 1.49 | 1,082 MB | lebih lambat dan RAM lebih tinggi |
+| Sentinel-token determinism (`w=4` 10/10, `w=8` 5/5) | bit-exact SHA-256 match | — | — | 0 stale anomalies |
+
+**NVIDIA Tesla T4 + `h264_nvenc`** — 4 vCPU, 31 GiB RAM, driver `580.178.04`, `h264_nvenc` lolos active probe (`doctor --json`), 1080p 60f @ 30fps kecuali disebut lain:
+
+| Scene / configuration | Wall time | Eff. FPS | Peak VRAM | Notes |
+|---|---:|---:|---:|---|
+| `test-scene.html`, `cpu-swiftshader w=1` | 9.38 s | 6.40 | — | baseline CPU |
+| `test-scene.html`, `gpu-vulkan w=1` + `h264_nvenc` | 7.19 s | 8.34 | 158 MB | |
+| `test-scene.html`, `gpu-egl w=1` + `h264_nvenc` | **6.12 s** | **9.80** | 158 MB | **+53% FPS vs CPU** |
+| `gpu-bench-scene.html` (400 lit instanced WebGL2 cubes), `cpu-swiftshader w=1` | 12.63 s | 4.75 | — | baseline CPU |
+| `gpu-bench-scene.html`, `gpu-vulkan w=1` + `h264_nvenc` | **8.73 s** | **6.87** | 158 MB | **~31% wall-time reduction vs CPU** |
+| `h264_nvenc` vs `libx264` — 1080p 120f, `gpu-vulkan w=1` | 13.23 s / 9.07 fps vs 15.39 s / 7.80 fps | — | — | `h264_nvenc` ~20.8% lower elapsed render time |
+| GPU determinism — `gpu-vulkan w=4` + `h264_nvenc`, 60f | — | — | 158 MB | **3/3 SHA-256 match**, 0 stale drops |
+
+**Rekomendasi:** gunakan `--workers 1` untuk CPU SwiftShader; di host ber-GPU gunakan `--backend gpu-egl` atau `--backend gpu-vulkan` dengan `h264_nvenc` (aktif otomatis lewat active probe).
+
 ## Robustness Testing (Colab / Kaggle)
 
 Heavy build and robustness testing is intended for hosted notebooks rather than small VPS disks. Open `notebooks/robustness_colab.ipynb` in Colab or Kaggle; it installs dependencies, downloads CEF, builds release binaries, and runs `scripts/robustness-suite.py` (preview determinism, multi-worker MP4 matrices, 1080p, Remotion fixture, audio mux, SSRF/loopback/JS/timeout failures, and MCP cancellation cleanup). Reports are written as `robustness-report.json` and `robustness-report.md` under the notebook work directory.
