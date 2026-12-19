@@ -244,6 +244,9 @@ fn i41_i43_doctor_success_json_schema() {
         "cpu_cores",
         "missing_shared_libs",
         "backends",
+        "detected_hw_encoder",
+        "gpu_devices",
+        "recommended_backend",
     ] {
         assert!(
             data.get(field).is_some(),
@@ -260,6 +263,9 @@ fn i41_i43_doctor_success_json_schema() {
         .map(|v| v.as_str().unwrap())
         .collect();
     assert!(backends.contains(&"cpu-swiftshader"));
+    assert!(data["detected_hw_encoder"].is_null());
+    assert!(data["gpu_devices"].is_array());
+    assert!(data["recommended_backend"].is_string());
     assert!(value.get("error").is_none());
 }
 

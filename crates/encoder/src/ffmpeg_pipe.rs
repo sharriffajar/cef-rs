@@ -7,12 +7,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::OnceLock;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 const STDERR_RING_LIMIT_BYTES: usize = 16 * 1024;
 /// Small stdin buffer: full BGRA frames are larger than this, so `BufWriter` bypasses the
 /// buffer and writes them straight to the pipe instead of copying each frame twice.
 const STDIN_BUF_CAP_BYTES: usize = 64 * 1024;
-static NVENC_USABLE: OnceLock<bool> = OnceLock::new();
+static HW_ENCODER_CACHE: OnceLock<Option<HwEncoder>> = OnceLock::new();
+const HW_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn enc_err(
     code: ErrorCode,
@@ -24,18 +26,307 @@ fn enc_err(
     StructuredError::new(code, msg, hint, retryable).with_failed_frame(frame)
 }
 
-fn is_nvenc_usable() -> bool {
-    *NVENC_USABLE.get_or_init(|| {
-        if !Path::new("/dev/nvidia0").exists() && !Path::new("/dev/nvidiactl").exists() {
+/// Hardware H.264 encoders auto-probed in platform priority order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HwEncoder {
+    Nvenc,
+    Vaapi,
+    Amf,
+    Qsv,
+    VideoToolbox,
+}
+
+impl HwEncoder {
+    pub const ALL: [HwEncoder; 5] = [
+        Self::Nvenc,
+        Self::Vaapi,
+        Self::Amf,
+        Self::Qsv,
+        Self::VideoToolbox,
+    ];
+
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::Nvenc => "nvenc",
+            Self::Vaapi => "vaapi",
+            Self::Amf => "amf",
+            Self::Qsv => "qsv",
+            Self::VideoToolbox => "videotoolbox",
+        }
+    }
+
+    pub const fn ffmpeg_name(self) -> &'static str {
+        match self {
+            Self::Nvenc => "h264_nvenc",
+            Self::Vaapi => "h264_vaapi",
+            Self::Amf => "h264_amf",
+            Self::Qsv => "h264_qsv",
+            Self::VideoToolbox => "h264_videotoolbox",
+        }
+    }
+
+    pub fn from_override(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "nvenc" | "h264_nvenc" => Some(Self::Nvenc),
+            "vaapi" | "h264_vaapi" => Some(Self::Vaapi),
+            "amf" | "h264_amf" => Some(Self::Amf),
+            "qsv" | "h264_qsv" => Some(Self::Qsv),
+            "videotoolbox" | "h264_videotoolbox" => Some(Self::VideoToolbox),
+            _ => None,
+        }
+    }
+}
+
+/// Parsed `CEF_RS_HW_ENCODER` override. Unknown values fall back to `Auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HwEncoderPreference {
+    Auto,
+    Off,
+    Explicit(HwEncoder),
+}
+
+pub fn parse_hw_encoder_override(value: Option<&str>) -> HwEncoderPreference {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return HwEncoderPreference::Auto;
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "auto" => HwEncoderPreference::Auto,
+        "off" | "none" | "disabled" => HwEncoderPreference::Off,
+        other => HwEncoder::from_override(other)
+            .map(HwEncoderPreference::Explicit)
+            .unwrap_or(HwEncoderPreference::Auto),
+    }
+}
+
+pub fn configured_hw_encoder_preference() -> HwEncoderPreference {
+    parse_hw_encoder_override(std::env::var("CEF_RS_HW_ENCODER").ok().as_deref())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncoderOs {
+    Linux,
+    Windows,
+    MacOs,
+    Other,
+}
+
+/// Platform-specific hardware encoder priority. The final fallback is always `libx264`.
+pub fn encoder_priority_for_os(os: EncoderOs) -> &'static [HwEncoder] {
+    match os {
+        EncoderOs::Linux => &[HwEncoder::Nvenc, HwEncoder::Vaapi, HwEncoder::Qsv],
+        EncoderOs::Windows => &[HwEncoder::Nvenc, HwEncoder::Amf, HwEncoder::Qsv],
+        EncoderOs::MacOs => &[HwEncoder::VideoToolbox],
+        EncoderOs::Other => &[],
+    }
+}
+
+fn current_encoder_os() -> EncoderOs {
+    if cfg!(target_os = "linux") {
+        EncoderOs::Linux
+    } else if cfg!(target_os = "windows") {
+        EncoderOs::Windows
+    } else if cfg!(target_os = "macos") {
+        EncoderOs::MacOs
+    } else {
+        EncoderOs::Other
+    }
+}
+
+pub fn candidate_hw_encoders(preference: HwEncoderPreference) -> Vec<HwEncoder> {
+    match preference {
+        HwEncoderPreference::Auto => encoder_priority_for_os(current_encoder_os()).to_vec(),
+        HwEncoderPreference::Off => Vec::new(),
+        HwEncoderPreference::Explicit(encoder) => vec![encoder],
+    }
+}
+
+fn select_hw_encoder_with<F>(preference: HwEncoderPreference, mut probe: F) -> Option<HwEncoder>
+where
+    F: FnMut(HwEncoder) -> bool,
+{
+    candidate_hw_encoders(preference)
+        .into_iter()
+        .find(|&encoder| probe(encoder))
+}
+
+/// Returns true when any Linux/WSL2 GPU device node exists under `dev_root`:
+/// `/dev/nvidia*`, `/dev/nvidiactl`, `/dev/dri/renderD*`, or `/dev/dxg`.
+fn gpu_device_nodes_present_in(dev_root: &Path) -> bool {
+    if (0..16).any(|idx| dev_root.join(format!("nvidia{idx}")).exists()) {
+        return true;
+    }
+    if dev_root.join("nvidiactl").exists() || dev_root.join("dxg").exists() {
+        return true;
+    }
+    std::fs::read_dir(dev_root.join("dri"))
+        .ok()
+        .is_some_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with("renderD"))
+        })
+}
+
+fn linux_gpu_device_nodes_present() -> bool {
+    if let Some(override_path) = std::env::var_os("CEF_RS_VAAPI_DEVICE") {
+        let path = PathBuf::from(override_path);
+        if !path.as_os_str().is_empty() && path.exists() {
+            return true;
+        }
+    }
+    gpu_device_nodes_present_in(Path::new("/dev"))
+}
+
+/// First usable DRM render node for VAAPI, or `CEF_RS_VAAPI_DEVICE` when set.
+pub fn detect_vaapi_device() -> Option<PathBuf> {
+    if let Some(override_path) = std::env::var_os("CEF_RS_VAAPI_DEVICE") {
+        let path = PathBuf::from(override_path);
+        if !path.as_os_str().is_empty() {
+            return Some(path);
+        }
+    }
+    (128..136)
+        .map(|idx| PathBuf::from(format!("/dev/dri/renderD{idx}")))
+        .find(|path| path.exists())
+}
+
+fn ffmpeg_encoder_listing() -> String {
+    Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+fn encoder_is_listed(listing: &str, encoder: HwEncoder) -> bool {
+    listing.lines().any(|line| {
+        line.split_whitespace()
+            .any(|token| token == encoder.ffmpeg_name())
+    })
+}
+
+fn run_probe_with_timeout(cmd: &mut Command, timeout: Duration) -> bool {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {}
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
             return false;
         }
-        Command::new("ffmpeg")
-            .args(["-hide_banner", "-encoders"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("h264_nvenc"))
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Active 1-frame encode probe (lavfi -> null) so a stale `-encoders` listing or broken driver
+/// cannot be mistaken for a usable hardware encoder.
+fn probe_encoder_actively(encoder: HwEncoder, vaapi_device: Option<&Path>) -> bool {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
+    if encoder == HwEncoder::Vaapi {
+        let Some(device) = vaapi_device else {
+            return false;
+        };
+        cmd.arg("-vaapi_device").arg(device);
+    }
+    cmd.args([
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=64x64:r=30",
+        "-frames:v",
+        "1",
+    ]);
+    match encoder {
+        HwEncoder::Nvenc => {
+            cmd.args([
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                "h264_nvenc",
+                "-f",
+                "null",
+                "-",
+            ]);
+        }
+        HwEncoder::Vaapi => {
+            cmd.args([
+                "-vf",
+                "format=nv12,hwupload",
+                "-c:v",
+                "h264_vaapi",
+                "-f",
+                "null",
+                "-",
+            ]);
+        }
+        HwEncoder::Amf => {
+            cmd.args(["-pix_fmt", "yuv420p", "-c:v", "h264_amf", "-f", "null", "-"]);
+        }
+        HwEncoder::Qsv => {
+            cmd.args(["-vf", "format=nv12", "-c:v", "h264_qsv", "-f", "null", "-"]);
+        }
+        HwEncoder::VideoToolbox => {
+            cmd.args([
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                "h264_videotoolbox",
+                "-f",
+                "null",
+                "-",
+            ]);
+        }
+    }
+    run_probe_with_timeout(&mut cmd, HW_PROBE_TIMEOUT)
+}
+
+fn detect_hw_encoder_uncached() -> Option<HwEncoder> {
+    let preference = configured_hw_encoder_preference();
+    let candidates = candidate_hw_encoders(preference);
+    if candidates.is_empty() {
+        return None;
+    }
+    // On a GPU-less Linux host/container there is nothing for an active encode probe to bind to;
+    // skip spawning ffmpeg probes so `doctor --json` stays fast without CEF_RS_HW_ENCODER=off.
+    if cfg!(target_os = "linux") && !linux_gpu_device_nodes_present() {
+        return None;
+    }
+    let listing = ffmpeg_encoder_listing();
+    if listing.is_empty() {
+        return None;
+    }
+    let vaapi_device = detect_vaapi_device();
+    select_hw_encoder_with(preference, |encoder| {
+        encoder_is_listed(&listing, encoder)
+            && probe_encoder_actively(encoder, vaapi_device.as_deref())
     })
+}
+
+/// Active-probed hardware encoder for this process (cached in a `OnceLock`), or `None` for
+/// `libx264` fallback. Honors `CEF_RS_HW_ENCODER=auto|off|nvenc|vaapi|amf|qsv|videotoolbox`.
+pub fn detected_hw_encoder() -> Option<HwEncoder> {
+    *HW_ENCODER_CACHE.get_or_init(detect_hw_encoder_uncached)
+}
+
+pub fn detected_hw_encoder_name() -> Option<&'static str> {
+    detected_hw_encoder().map(HwEncoder::ffmpeg_name)
 }
 
 fn nvenc_preset(preset: EncoderPreset) -> &'static str {
@@ -46,6 +337,157 @@ fn nvenc_preset(preset: EncoderPreset) -> &'static str {
         EncoderPreset::Fast => "p4",
         EncoderPreset::Medium => "p5",
         EncoderPreset::Slow => "p6",
+    }
+}
+
+fn qsv_preset(preset: EncoderPreset) -> &'static str {
+    match preset {
+        EncoderPreset::Ultrafast | EncoderPreset::Superfast | EncoderPreset::Veryfast => "veryfast",
+        EncoderPreset::Faster => "faster",
+        EncoderPreset::Fast => "fast",
+        EncoderPreset::Medium => "medium",
+        EncoderPreset::Slow => "slow",
+    }
+}
+
+fn amf_quality(preset: EncoderPreset) -> &'static str {
+    match preset {
+        EncoderPreset::Ultrafast
+        | EncoderPreset::Superfast
+        | EncoderPreset::Veryfast
+        | EncoderPreset::Faster => "speed",
+        EncoderPreset::Fast | EncoderPreset::Medium => "balanced",
+        EncoderPreset::Slow => "quality",
+    }
+}
+
+fn videotoolbox_quality(crf: u8) -> String {
+    // VideoToolbox uses 0..=100 quality (higher is better); map x264 CRF 0..=51 to it.
+    let quality = 100u32.saturating_sub((crf as u32 * 100) / 51);
+    quality.clamp(1, 100).to_string()
+}
+
+const BASE_SCALE_FILTER: &str =
+    "scale=in_range=full:out_range=tv:out_color_matrix=bt709:flags=fast_bilinear";
+
+/// FFmpeg arguments derived for one selected encoder (hardware or libx264 fallback).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncoderPlan {
+    pub pre_input_args: Vec<String>,
+    pub video_filter: String,
+    pub encoder_args: Vec<String>,
+    pub output_pix_fmt: Option<&'static str>,
+}
+
+/// Builds the FFmpeg arguments for `encoder` (`None` = `libx264` fallback). Pure and platform-neutral
+/// so every vendor branch can be unit-tested on any host.
+pub fn build_encoder_plan(
+    encoder: Option<HwEncoder>,
+    encoding: &EncodingConfig,
+    vaapi_device: Option<&Path>,
+) -> EncoderPlan {
+    let crf = encoding.crf.to_string();
+    match encoder {
+        None => EncoderPlan {
+            pre_input_args: Vec::new(),
+            video_filter: BASE_SCALE_FILTER.to_string(),
+            encoder_args: vec![
+                "-c:v".into(),
+                "libx264".into(),
+                "-preset".into(),
+                encoding.preset.as_str().into(),
+                "-crf".into(),
+                crf,
+                "-x264-params".into(),
+                "open-gop=0:stitchable=1:scenecut=0".into(),
+            ],
+            output_pix_fmt: Some("yuv420p"),
+        },
+        Some(HwEncoder::Nvenc) => EncoderPlan {
+            pre_input_args: Vec::new(),
+            video_filter: BASE_SCALE_FILTER.to_string(),
+            encoder_args: vec![
+                "-c:v".into(),
+                "h264_nvenc".into(),
+                "-preset".into(),
+                nvenc_preset(encoding.preset).into(),
+                "-rc".into(),
+                "constqp".into(),
+                "-qp".into(),
+                crf,
+                "-bf".into(),
+                "0".into(),
+                "-no-scenecut".into(),
+                "1".into(),
+                "-forced-idr".into(),
+                "1".into(),
+            ],
+            output_pix_fmt: Some("yuv420p"),
+        },
+        Some(HwEncoder::Vaapi) => EncoderPlan {
+            pre_input_args: vec![
+                "-vaapi_device".into(),
+                vaapi_device
+                    .unwrap_or_else(|| Path::new("/dev/dri/renderD128"))
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
+            video_filter: format!("{BASE_SCALE_FILTER},format=nv12,hwupload"),
+            encoder_args: vec![
+                "-c:v".into(),
+                "h264_vaapi".into(),
+                "-rc_mode".into(),
+                "CQP".into(),
+                "-qp".into(),
+                crf,
+            ],
+            output_pix_fmt: None,
+        },
+        Some(HwEncoder::Amf) => EncoderPlan {
+            pre_input_args: Vec::new(),
+            video_filter: BASE_SCALE_FILTER.to_string(),
+            encoder_args: vec![
+                "-c:v".into(),
+                "h264_amf".into(),
+                "-quality".into(),
+                amf_quality(encoding.preset).into(),
+                "-rc".into(),
+                "cqp".into(),
+                "-qp_i".into(),
+                crf.clone(),
+                "-qp_p".into(),
+                crf.clone(),
+                "-qp_b".into(),
+                crf,
+            ],
+            output_pix_fmt: Some("yuv420p"),
+        },
+        Some(HwEncoder::Qsv) => EncoderPlan {
+            pre_input_args: Vec::new(),
+            video_filter: format!("{BASE_SCALE_FILTER},format=nv12"),
+            encoder_args: vec![
+                "-c:v".into(),
+                "h264_qsv".into(),
+                "-preset".into(),
+                qsv_preset(encoding.preset).into(),
+                "-global_quality".into(),
+                crf,
+                "-look_ahead".into(),
+                "0".into(),
+            ],
+            output_pix_fmt: Some("nv12"),
+        },
+        Some(HwEncoder::VideoToolbox) => EncoderPlan {
+            pre_input_args: Vec::new(),
+            video_filter: BASE_SCALE_FILTER.to_string(),
+            encoder_args: vec![
+                "-c:v".into(),
+                "h264_videotoolbox".into(),
+                "-q:v".into(),
+                videotoolbox_quality(encoding.crf),
+            ],
+            output_pix_fmt: Some("yuv420p"),
+        },
     }
 }
 
@@ -75,7 +517,7 @@ pub struct FfmpegPipeConfig<'a> {
 }
 
 /// Streams ordered uncompressed BGRA frames into a single external FFmpeg subprocess
-/// (H.264 / auto-NVENC + optional AAC audio mux + atomic same-dir rename).
+/// (H.264 hardware auto-probe with safe libx264 fallback + optional AAC audio mux + atomic rename).
 pub struct FfmpegPipe {
     width: u32,
     height: u32,
@@ -112,9 +554,26 @@ impl FfmpegPipe {
         let tmp_output_path = temp_output_path_for(cfg.output_path);
         let video_size = format!("{}x{}", cfg.width, cfg.height);
         let fps_str = cfg.fps.to_string();
-        let crf_str = cfg.encoding.crf.to_string();
         let timescale = ((cfg.fps as u64) * 1000).to_string();
-        let use_nvenc = cfg.prefer_nvenc && is_nvenc_usable();
+        let preference = configured_hw_encoder_preference();
+        let use_hw_encoder = match preference {
+            HwEncoderPreference::Off => false,
+            // Explicit env selection is useful for benchmarking even with a CPU render backend;
+            // failed active probes still fall back silently to libx264.
+            HwEncoderPreference::Explicit(_) => true,
+            HwEncoderPreference::Auto => cfg.prefer_nvenc,
+        };
+        let selected_hw = if use_hw_encoder {
+            detected_hw_encoder()
+        } else {
+            None
+        };
+        let vaapi_device = if selected_hw == Some(HwEncoder::Vaapi) {
+            detect_vaapi_device()
+        } else {
+            None
+        };
+        let plan = build_encoder_plan(selected_hw, cfg.encoding, vaapi_device.as_deref());
 
         let mut cmd = Command::new("ffmpeg");
         cmd.args([
@@ -125,6 +584,11 @@ impl FfmpegPipe {
             "warning",
             "-filter_threads",
             "2",
+        ]);
+        if !plan.pre_input_args.is_empty() {
+            cmd.args(&plan.pre_input_args);
+        }
+        cmd.args([
             "-f",
             "rawvideo",
             "-pixel_format",
@@ -144,44 +608,13 @@ impl FfmpegPipe {
             cmd.arg("-i").arg(audio);
         }
 
-        cmd.args([
-            "-vf",
-            "scale=in_range=full:out_range=tv:out_color_matrix=bt709:flags=fast_bilinear",
-        ]);
+        cmd.args(["-vf", &plan.video_filter]);
+        cmd.args(&plan.encoder_args);
 
-        if use_nvenc {
-            cmd.args([
-                "-c:v",
-                "h264_nvenc",
-                "-preset",
-                nvenc_preset(cfg.encoding.preset),
-                "-rc",
-                "constqp",
-                "-qp",
-                &crf_str,
-                "-bf",
-                "0",
-                "-no-scenecut",
-                "1",
-                "-forced-idr",
-                "1",
-            ]);
-        } else {
-            cmd.args([
-                "-c:v",
-                "libx264",
-                "-preset",
-                cfg.encoding.preset.as_str(),
-                "-crf",
-                &crf_str,
-                "-x264-params",
-                "open-gop=0:stitchable=1:scenecut=0",
-            ]);
+        if let Some(pix_fmt) = plan.output_pix_fmt {
+            cmd.args(["-pix_fmt", pix_fmt]);
         }
-
         cmd.args([
-            "-pix_fmt",
-            "yuv420p",
             "-color_range",
             "tv",
             "-colorspace",
@@ -218,7 +651,7 @@ impl FfmpegPipe {
             enc_err(
                 code,
                 format!("Failed to spawn ffmpeg encoder: {err}"),
-                "Ensure ffmpeg with libx264 support is installed and available in PATH.",
+                "Ensure ffmpeg with libx264 support (and optional GPU drivers for hardware encoding) is installed in PATH.",
                 false,
                 None,
             )
@@ -283,7 +716,7 @@ impl FfmpegPipe {
             return Err(enc_err(
                 ErrorCode::EncoderFailed,
                 format!("FFmpeg exited with status {status}: {}", stderr_log.trim()),
-                "Verify ffmpeg has libx264/h264_nvenc and AAC enabled and sufficient disk space.",
+                "Verify ffmpeg has libx264 or a working hardware H.264 encoder, AAC, and sufficient disk space.",
                 false,
                 None,
             ));
@@ -429,5 +862,235 @@ mod tests {
         let expected = String::from_utf8_lossy(&utf8[1..]).into_owned();
         assert_eq!(drain_bounded_reader(Cursor::new(utf8)), expected);
         assert!(drain_bounded_reader(Cursor::new(vec![b'x'; 10])).len() == 10);
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_hw_encoder_override_accepts_auto_off_and_vendor_aliases() {
+        assert_eq!(parse_hw_encoder_override(None), HwEncoderPreference::Auto);
+        assert_eq!(
+            parse_hw_encoder_override(Some("")),
+            HwEncoderPreference::Auto
+        );
+        assert_eq!(
+            parse_hw_encoder_override(Some(" AUTO ")),
+            HwEncoderPreference::Auto
+        );
+        assert_eq!(
+            parse_hw_encoder_override(Some("off")),
+            HwEncoderPreference::Off
+        );
+        assert_eq!(
+            parse_hw_encoder_override(Some("disabled")),
+            HwEncoderPreference::Off
+        );
+        for (raw, expected) in [
+            ("nvenc", HwEncoder::Nvenc),
+            ("h264_nvenc", HwEncoder::Nvenc),
+            ("VAAPI", HwEncoder::Vaapi),
+            ("h264_vaapi", HwEncoder::Vaapi),
+            ("amf", HwEncoder::Amf),
+            ("h264_amf", HwEncoder::Amf),
+            ("qsv", HwEncoder::Qsv),
+            ("h264_qsv", HwEncoder::Qsv),
+            ("videotoolbox", HwEncoder::VideoToolbox),
+            ("h264_videotoolbox", HwEncoder::VideoToolbox),
+        ] {
+            assert_eq!(
+                parse_hw_encoder_override(Some(raw)),
+                HwEncoderPreference::Explicit(expected),
+                "override {raw}"
+            );
+        }
+        assert_eq!(
+            parse_hw_encoder_override(Some("unknown-vendor")),
+            HwEncoderPreference::Auto
+        );
+    }
+
+    #[test]
+    fn encoder_priority_order_matches_platform_policy() {
+        assert_eq!(
+            encoder_priority_for_os(EncoderOs::Linux),
+            &[HwEncoder::Nvenc, HwEncoder::Vaapi, HwEncoder::Qsv]
+        );
+        assert_eq!(
+            encoder_priority_for_os(EncoderOs::Windows),
+            &[HwEncoder::Nvenc, HwEncoder::Amf, HwEncoder::Qsv]
+        );
+        assert_eq!(
+            encoder_priority_for_os(EncoderOs::MacOs),
+            &[HwEncoder::VideoToolbox]
+        );
+        assert!(encoder_priority_for_os(EncoderOs::Other).is_empty());
+    }
+
+    #[test]
+    fn encoder_selection_probes_in_order_and_falls_back_safely() {
+        let order = encoder_priority_for_os(current_encoder_os());
+        let mut probed = Vec::new();
+        let none = select_hw_encoder_with(HwEncoderPreference::Auto, |encoder| {
+            probed.push(encoder);
+            false
+        });
+        assert_eq!(none, None);
+        assert_eq!(probed, order);
+
+        if let Some(&target) = order.last() {
+            let mut probed = Vec::new();
+            let picked = select_hw_encoder_with(HwEncoderPreference::Auto, |encoder| {
+                probed.push(encoder);
+                encoder == target
+            });
+            assert_eq!(picked, Some(target));
+            assert_eq!(probed, order);
+        }
+
+        let mut probed = Vec::new();
+        let explicit =
+            select_hw_encoder_with(HwEncoderPreference::Explicit(HwEncoder::Amf), |encoder| {
+                probed.push(encoder);
+                false
+            });
+        assert_eq!(explicit, None);
+        assert_eq!(probed, vec![HwEncoder::Amf]);
+
+        let mut probed = Vec::new();
+        let off = select_hw_encoder_with(HwEncoderPreference::Off, |encoder| {
+            probed.push(encoder);
+            true
+        });
+        assert_eq!(off, None);
+        assert!(probed.is_empty(), "off must not probe any encoder");
+    }
+
+    #[test]
+    fn build_encoder_plan_covers_all_vendors_and_libx264_fallback() {
+        let encoding = EncodingConfig {
+            crf: 18,
+            preset: EncoderPreset::Fast,
+        };
+
+        let libx264 = build_encoder_plan(None, &encoding, None);
+        assert!(libx264.pre_input_args.is_empty());
+        assert_eq!(libx264.output_pix_fmt, Some("yuv420p"));
+        assert_eq!(libx264.video_filter, BASE_SCALE_FILTER);
+        assert_eq!(
+            libx264.encoder_args,
+            strings(&[
+                "-c:v",
+                "libx264",
+                "-preset",
+                "fast",
+                "-crf",
+                "18",
+                "-x264-params",
+                "open-gop=0:stitchable=1:scenecut=0"
+            ])
+        );
+
+        let nvenc = build_encoder_plan(Some(HwEncoder::Nvenc), &encoding, None);
+        assert!(nvenc.pre_input_args.is_empty());
+        assert_eq!(nvenc.output_pix_fmt, Some("yuv420p"));
+        assert_eq!(
+            nvenc.encoder_args,
+            strings(&[
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p4",
+                "-rc",
+                "constqp",
+                "-qp",
+                "18",
+                "-bf",
+                "0",
+                "-no-scenecut",
+                "1",
+                "-forced-idr",
+                "1"
+            ])
+        );
+
+        let vaapi = build_encoder_plan(
+            Some(HwEncoder::Vaapi),
+            &encoding,
+            Some(Path::new("/dev/dri/renderD128")),
+        );
+        assert_eq!(
+            vaapi.pre_input_args,
+            strings(&["-vaapi_device", "/dev/dri/renderD128"])
+        );
+        assert_eq!(
+            vaapi.video_filter,
+            "scale=in_range=full:out_range=tv:out_color_matrix=bt709:flags=fast_bilinear,format=nv12,hwupload"
+        );
+        assert_eq!(
+            vaapi.encoder_args,
+            strings(&["-c:v", "h264_vaapi", "-rc_mode", "CQP", "-qp", "18"])
+        );
+        assert_eq!(vaapi.output_pix_fmt, None);
+
+        let amf = build_encoder_plan(Some(HwEncoder::Amf), &encoding, None);
+        assert!(amf.pre_input_args.is_empty());
+        assert_eq!(amf.output_pix_fmt, Some("yuv420p"));
+        assert_eq!(
+            amf.encoder_args,
+            strings(&[
+                "-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "18", "-qp_p",
+                "18", "-qp_b", "18"
+            ])
+        );
+
+        let qsv = build_encoder_plan(Some(HwEncoder::Qsv), &encoding, None);
+        assert!(qsv.pre_input_args.is_empty());
+        assert_eq!(qsv.output_pix_fmt, Some("nv12"));
+        assert_eq!(
+            qsv.video_filter,
+            "scale=in_range=full:out_range=tv:out_color_matrix=bt709:flags=fast_bilinear,format=nv12"
+        );
+        assert_eq!(
+            qsv.encoder_args,
+            strings(&[
+                "-c:v",
+                "h264_qsv",
+                "-preset",
+                "fast",
+                "-global_quality",
+                "18",
+                "-look_ahead",
+                "0"
+            ])
+        );
+
+        let vt = build_encoder_plan(Some(HwEncoder::VideoToolbox), &encoding, None);
+        assert!(vt.pre_input_args.is_empty());
+        assert_eq!(vt.output_pix_fmt, Some("yuv420p"));
+        assert_eq!(
+            vt.encoder_args,
+            strings(&["-c:v", "h264_videotoolbox", "-q:v", "65"])
+        );
+    }
+
+    #[test]
+    fn gpu_device_node_detection_supports_nvidia_dri_and_wsl_dxg() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(!gpu_device_nodes_present_in(root.path()));
+        std::fs::create_dir_all(root.path().join("dri")).unwrap();
+        assert!(!gpu_device_nodes_present_in(root.path()));
+
+        std::fs::write(root.path().join("dri/renderD128"), b"").unwrap();
+        assert!(gpu_device_nodes_present_in(root.path()));
+
+        let nvidia = tempfile::tempdir().unwrap();
+        std::fs::write(nvidia.path().join("nvidia0"), b"").unwrap();
+        assert!(gpu_device_nodes_present_in(nvidia.path()));
+
+        let wsl = tempfile::tempdir().unwrap();
+        std::fs::write(wsl.path().join("dxg"), b"").unwrap();
+        assert!(gpu_device_nodes_present_in(wsl.path()));
     }
 }

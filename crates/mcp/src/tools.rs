@@ -362,6 +362,9 @@ mod tests {
             cpu_cores: 1,
             missing_shared_libs: Vec::new(),
             backends: vec!["cpu-swiftshader".to_string()],
+            detected_hw_encoder: None,
+            gpu_devices: Vec::new(),
+            recommended_backend: "cpu-swiftshader".to_string(),
         }
     }
 
