@@ -15,6 +15,9 @@ pub const BUFFER_POOL_SLOTS: usize = 3;
 /// before sending any retry `BeginFrame` (avoids piling extra paints into the pipeline).
 pub const FIRST_RETRY_DELAY: Duration = Duration::from_millis(1500);
 pub const REPEAT_RETRY_INTERVAL: Duration = Duration::from_millis(1000);
+/// Max immediate TriggerPaint actions emitted for stale OnPaint drops within one AwaitingPaint
+/// state; after that the normal tick/fallback backoff takes over.
+pub const MAX_STALE_PAINT_FAST_RETRIES: u32 = 3;
 pub const FRAME_TOKEN_MASK: u32 = 0x00FF_FFFF;
 
 /// 24-bit non-zero token painted into the 1x1 sentinel pixel at `(0, height)` for `frame`.
@@ -299,6 +302,7 @@ pub struct FrameStepper {
     pub reserved_buffer: Option<Vec<u8>>,
     pub retry_count: u32,
     pub stale_paint_drops: u64,
+    pub stale_paint_fast_retries: u32,
     pub last_retry_at: Instant,
     pub state_entered_at: Instant,
     pub started_at: Instant,
@@ -347,6 +351,7 @@ impl FrameStepper {
             reserved_buffer: None,
             retry_count: 0,
             stale_paint_drops: 0,
+            stale_paint_fast_retries: 0,
             last_retry_at: now,
             state_entered_at: now,
             started_at: now,
@@ -412,6 +417,7 @@ impl FrameStepper {
         self.state_entered_at = now;
         self.last_retry_at = now;
         self.retry_count = 0;
+        self.stale_paint_fast_retries = 0;
         self.pump_signal.schedule_work(0);
     }
 
@@ -630,6 +636,13 @@ impl FrameStepper {
                     "[cef-rs-worker] stale OnPaint dropped tab={} frame={} got_token={} expected_token={}",
                     self.tab_id, frame, got_token, expected_token
                 );
+                // Pump the next BeginFrame immediately so the valid paint for this frame does not
+                // wait for the 1500 ms watchdog delay. Bound consecutive fast retries per frame so
+                // a broken/stuck compositor cannot tight-loop; the normal tick backoff resumes after.
+                if self.stale_paint_fast_retries < MAX_STALE_PAINT_FAST_RETRIES {
+                    self.stale_paint_fast_retries += 1;
+                    return StepperAction::TriggerPaint;
+                }
                 return StepperAction::None;
             }
             &buffer[..logical_len]
@@ -998,16 +1011,21 @@ mod tests {
                 // the stepper in AwaitingPaint until the matching token arrives.
                 let stale_frame = if f == 0 { 1 } else { f.wrapping_sub(1) };
                 let stale_token_buf = render_paint_buffer(4, 4, stale_frame, None);
-                assert_eq!(s.on_paint(4, 5, &stale_token_buf), StepperAction::None);
+                assert_eq!(
+                    s.on_paint(4, 5, &stale_token_buf),
+                    StepperAction::TriggerPaint
+                );
                 assert_eq!(s.state, StepperState::AwaitingPaint { frame: f, slot_id });
                 assert_eq!(s.frame_counter, idx);
                 assert_eq!(s.stale_paint_drops, idx as u64 + 1);
+                assert_eq!(s.stale_paint_fast_retries, 1);
 
                 let matching_paint = render_paint_buffer(4, 4, f, None);
                 assert_eq!(s.on_paint(4, 5, &matching_paint), StepperAction::None);
                 assert_eq!(s.state, StepperState::Idle);
                 assert_eq!(s.frame_counter, idx + 1);
                 assert_eq!(s.stale_paint_drops, idx as u64 + 1);
+                assert_eq!(s.stale_paint_fast_retries, 0);
             }
         }
     }
@@ -1081,9 +1099,10 @@ mod tests {
             }
         );
 
-        // Stale paint from the previous frame (token for frame 6 instead of frame 7).
+        // Stale paint from the previous frame (token for frame 6 instead of frame 7): dropped,
+        // but immediately re-triggers one BeginFrame without waiting for the 1500 ms watchdog.
         let stale = render_paint_buffer(4, 4, 6, None);
-        assert_eq!(s.on_paint(4, 5, &stale), StepperAction::None);
+        assert_eq!(s.on_paint(4, 5, &stale), StepperAction::TriggerPaint);
         assert_eq!(
             s.state,
             StepperState::AwaitingPaint {
@@ -1093,10 +1112,11 @@ mod tests {
         );
         assert_eq!(s.frame_counter, 0);
         assert_eq!(s.stale_paint_drops, 1);
+        assert_eq!(s.stale_paint_fast_retries, 1);
 
         // Unpainted/black sentinel pixel decodes to token 0 and must also be dropped.
         let black = render_paint_buffer(4, 4, 7, Some(0));
-        assert_eq!(s.on_paint(4, 5, &black), StepperAction::None);
+        assert_eq!(s.on_paint(4, 5, &black), StepperAction::TriggerPaint);
         assert_eq!(
             s.state,
             StepperState::AwaitingPaint {
@@ -1106,6 +1126,22 @@ mod tests {
         );
         assert_eq!(s.frame_counter, 0);
         assert_eq!(s.stale_paint_drops, 2);
+        assert_eq!(s.stale_paint_fast_retries, 2);
+
+        // Third stale drop still uses the fast path; the fourth is rate-limited back to tick.
+        assert_eq!(s.on_paint(4, 5, &stale), StepperAction::TriggerPaint);
+        assert_eq!(s.stale_paint_fast_retries, 3);
+        assert_eq!(s.on_paint(4, 5, &black), StepperAction::None);
+        assert_eq!(
+            s.state,
+            StepperState::AwaitingPaint {
+                frame: 7,
+                slot_id: 3
+            }
+        );
+        assert_eq!(s.frame_counter, 0);
+        assert_eq!(s.stale_paint_drops, 4);
+        assert_eq!(s.stale_paint_fast_retries, 3);
 
         // Matching token is accepted and only the logical first width*height pixels are used.
         let mut matching = render_paint_buffer(4, 4, 7, None);
@@ -1114,6 +1150,32 @@ mod tests {
         assert_eq!(s.on_paint(4, 5, &matching), StepperAction::None);
         assert_eq!(s.state, StepperState::Idle);
         assert_eq!(s.frame_counter, 1);
+        assert_eq!(s.stale_paint_drops, 4);
+        assert_eq!(s.stale_paint_fast_retries, 0);
+    }
+
+    /// Fast-path stale retry budget is reset for each new frame's AwaitingPaint state.
+    #[test]
+    fn stale_paint_fast_retry_budget_resets_per_frame() {
+        let mut s = make_render_stepper(0, BridgeMode::Required, 5_000);
+        s.on_load_end();
+        s.on_console_message(false, "__CEF_BRIDGE_READY__");
+        for frame in 0..2u32 {
+            s.assign_frame(frame, frame as usize);
+            assert_eq!(
+                s.on_console_message(false, &format!("__CEF_FRAME_READY__:{frame}"))
+                    .1,
+                StepperAction::TriggerPaint
+            );
+            let stale = render_paint_buffer(4, 4, frame.wrapping_add(100), None);
+            assert_eq!(s.on_paint(4, 5, &stale), StepperAction::TriggerPaint);
+            assert_eq!(s.stale_paint_fast_retries, 1);
+            let matching = render_paint_buffer(4, 4, frame, None);
+            assert_eq!(s.on_paint(4, 5, &matching), StepperAction::None);
+            assert_eq!(s.state, StepperState::Idle);
+            assert_eq!(s.stale_paint_fast_retries, 0);
+        }
+        assert_eq!(s.frame_counter, 2);
         assert_eq!(s.stale_paint_drops, 2);
     }
 

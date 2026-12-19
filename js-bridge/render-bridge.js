@@ -13,7 +13,6 @@
   const nativeRaf = window.requestAnimationFrame.bind(window);
   const nativeLog = console.log.bind(console);
   const nativeError = console.error.bind(console);
-  const active2dContexts = new Set();
 
   // Bridge mode reserves one extra OSR row for the per-frame token sentinel. Hide that row from
   // responsive scene code while still allowing the fixed sentinel element to target it.
@@ -127,15 +126,13 @@
     for (const entry of pending) entry.cb(activeVirtualTs);
   };
 
-  // Preserve WebGL drawing buffer for OSR capture and track 2D contexts for Skia flushing.
+  // Preserve the WebGL drawing buffer for OSR capture without touching 2D canvases.
   const origGetContext = HTMLCanvasElement.prototype.getContext;
   HTMLCanvasElement.prototype.getContext = function (type, attrs) {
     if (type === "webgl" || type === "webgl2") {
       return origGetContext.call(this, type, { ...attrs, preserveDrawingBuffer: true });
     }
-    const ctx = origGetContext.call(this, type, attrs);
-    if (type === "2d" && ctx) active2dContexts.add(ctx);
-    return ctx;
+    return origGetContext.call(this, type, attrs);
   };
 
   // Deterministic rAF shim avoids external_begin_frame_enabled circular deadlock.
@@ -186,19 +183,14 @@
           await new Promise((r) => setTimeout(r, 0));
         }
         if (glContext) {
-          // Ensure WebGL draw calls complete before Blink commits the texture mailbox to Viz.
-          glContext.finish();
-        }
-        for (const ctx2d of active2dContexts) {
-          try {
-            if (ctx2d.canvas?.width > 0 && ctx2d.canvas?.height > 0) ctx2d.getImageData(0, 0, 1, 1);
-          } catch (_) {}
+          // Submit WebGL commands without a hard CPU-GPU pipeline stall; token validation
+          // guarantees only the matching frame is accepted.
+          glContext.flush();
         }
         markCompositorDamage();
         paintFrameSentinel(frame);
         if (document.documentElement) void document.documentElement.offsetHeight;
-        // Mandatory 2-phase Blink/Viz commit barrier for ALL scenes (WebGL + DOM + 2D Canvas).
-        // Guarantees Blink commits both DOM and WebGL texture mailbox to Viz before TriggerPaint.
+        // Two-phase Blink/Viz commit barrier (seeked/commit BeginFrames drive each rAF).
         await new Promise((resolve) => {
           nativeRaf(() => {
             nativeRaf(resolve);
