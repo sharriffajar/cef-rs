@@ -11,8 +11,30 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const BUFFER_POOL_SLOTS: usize = 3;
-pub const FIRST_RETRY_DELAY: Duration = Duration::from_millis(80);
-pub const REPEAT_RETRY_INTERVAL: Duration = Duration::from_millis(150);
+/// SwiftShader at 1080p can take 550-800 ms per frame; give the bridge handshake time to finish
+/// before sending any retry `BeginFrame` (avoids piling extra paints into the pipeline).
+pub const FIRST_RETRY_DELAY: Duration = Duration::from_millis(1500);
+pub const REPEAT_RETRY_INTERVAL: Duration = Duration::from_millis(1000);
+pub const FRAME_TOKEN_MASK: u32 = 0x00FF_FFFF;
+
+/// 24-bit non-zero token painted into the 1x1 sentinel pixel at `(0, height)` for `frame`.
+/// `frame + 1` keeps frame 0 distinguishable from an unpainted/black sentinel row.
+pub fn frame_sentinel_token(frame: u32) -> u32 {
+    let token = frame.wrapping_add(1) & FRAME_TOKEN_MASK;
+    if token == 0 {
+        1
+    } else {
+        token
+    }
+}
+
+/// Decodes the 24-bit sentinel token from one BGRA pixel (B, G, R, A byte order).
+pub fn sentinel_token_from_bgra(pixel: &[u8]) -> Option<u32> {
+    if pixel.len() < 4 {
+        return None;
+    }
+    Some(((pixel[0] as u32) << 16) | ((pixel[1] as u32) << 8) | (pixel[2] as u32))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepperState {
@@ -276,6 +298,7 @@ pub struct FrameStepper {
     pub bridge_ready: bool,
     pub reserved_buffer: Option<Vec<u8>>,
     pub retry_count: u32,
+    pub stale_paint_drops: u64,
     pub last_retry_at: Instant,
     pub state_entered_at: Instant,
     pub started_at: Instant,
@@ -323,6 +346,7 @@ impl FrameStepper {
             bridge_ready: false,
             reserved_buffer: None,
             retry_count: 0,
+            stale_paint_drops: 0,
             last_retry_at: now,
             state_entered_at: now,
             started_at: now,
@@ -344,6 +368,20 @@ impl FrameStepper {
             self.state,
             StepperState::Seeking { .. } | StepperState::AwaitingPaint { .. }
         )
+    }
+
+    /// Extra OSR rows reserved for the frame-token sentinel. `BridgeMode::None` (`--no-bridge`)
+    /// uses the logical height unchanged.
+    pub fn sentinel_rows(&self) -> u32 {
+        match self.bridge_mode {
+            BridgeMode::Required => 1,
+            BridgeMode::None => 0,
+        }
+    }
+
+    /// Viewport height CEF should paint (logical height plus the optional sentinel row).
+    pub fn paint_height(&self) -> u32 {
+        self.height.saturating_add(self.sentinel_rows())
     }
 
     fn emit(&self, msg: &WorkerMessage) {
@@ -557,8 +595,10 @@ impl FrameStepper {
         let StepperState::AwaitingPaint { frame, slot_id } = self.state else {
             return StepperAction::None;
         };
-        let expected = (self.width as usize) * (self.height as usize) * 4;
-        if paint_width != self.width || paint_height != self.height || buffer.len() != expected {
+        let expected_height = self.paint_height();
+        let expected = (self.width as usize) * (expected_height as usize) * 4;
+        if paint_width != self.width || paint_height != expected_height || buffer.len() != expected
+        {
             return self.fail(
                 StructuredError::new(
                     ErrorCode::InternalError,
@@ -567,7 +607,7 @@ impl FrameStepper {
                         self.tab_id,
                         buffer.len(),
                         self.width,
-                        self.height
+                        expected_height
                     ),
                     "Ensure browser viewport matches requested width and height.",
                     true,
@@ -576,10 +616,31 @@ impl FrameStepper {
             );
         }
 
+        let logical_len = (self.width as usize) * (self.height as usize) * 4;
+        let frame_data = if self.bridge_mode == BridgeMode::Required {
+            // The 1x1 sentinel pixel at (0, height) must carry this frame's token. A stale OnPaint
+            // from an earlier BeginFrame/retry carries the previous token and is dropped without
+            // touching state, SHM, or the preview encoder.
+            let got_token =
+                sentinel_token_from_bgra(&buffer[logical_len..logical_len + 4]).unwrap_or(0);
+            let expected_token = frame_sentinel_token(frame);
+            if got_token != expected_token {
+                self.stale_paint_drops += 1;
+                eprintln!(
+                    "[cef-rs-worker] stale OnPaint dropped tab={} frame={} got_token={} expected_token={}",
+                    self.tab_id, frame, got_token, expected_token
+                );
+                return StepperAction::None;
+            }
+            &buffer[..logical_len]
+        } else {
+            &buffer[..logical_len]
+        };
+
         match self.mode {
             WorkerMode::Render => {
                 if let Some(shm) = &self.shm {
-                    if let Err(err) = shm.write_slot(slot_id, buffer) {
+                    if let Err(err) = shm.write_slot(slot_id, frame_data) {
                         return self.fail(err.with_failed_frame(Some(frame)));
                     }
                 }
@@ -599,7 +660,7 @@ impl FrameStepper {
                     .cloned()
                     .unwrap_or_else(|| PathBuf::from(format!("frame_{frame:06}.png")));
                 if let Some(mut slot) = self.reserved_buffer.take() {
-                    slot.copy_from_slice(buffer);
+                    slot.copy_from_slice(frame_data);
                     if let Some(enc) = &self.encoder {
                         if !enc.submit_frame(frame, path, slot, self.width, self.height) {
                             return self.fail(
@@ -623,7 +684,7 @@ impl FrameStepper {
 
     /// Periodic watchdog & retry tick (runs on TID_UI).
     ///
-    /// Preserves the verified periodic retry cadence (80ms initial, then every 150ms):
+    /// Preserves the periodic retry cadence (1500ms initial, then every 1000ms):
     ///   - `Seeking { .. }` -> `CommitBeginFrame`
     ///   - `AwaitingPaint { .. }` -> `FallbackInvalidate`
     ///
@@ -828,12 +889,34 @@ mod tests {
         )
     }
 
+    fn sentinel_pixel_bgra(token: u32) -> [u8; 4] {
+        [
+            ((token >> 16) & 0xFF) as u8,
+            ((token >> 8) & 0xFF) as u8,
+            (token & 0xFF) as u8,
+            255,
+        ]
+    }
+
+    fn render_paint_buffer(
+        width: u32,
+        height: u32,
+        frame: u32,
+        token_override: Option<u32>,
+    ) -> Vec<u8> {
+        let logical = (width as usize) * (height as usize) * 4;
+        let mut buffer = vec![0u8; logical + (width as usize) * 4];
+        let token = token_override.unwrap_or_else(|| frame_sentinel_token(frame));
+        buffer[logical..logical + 4].copy_from_slice(&sentinel_pixel_bgra(token));
+        buffer
+    }
+
     /// Property Test: Multi-tab `Idle -> Seeking -> AwaitingPaint -> Idle` rejects ALL stray paints
     /// and out-of-order frame tokens across 200 randomized runs.
     #[test]
     fn prop_render_stepper_rejects_stray_paints_and_returns_to_idle() {
         let mut rng = Rng(0x57E9_9E20_0001_0002);
-        let valid_buf = vec![0u8; 4 * 4 * 4];
+        let stray_paint = render_paint_buffer(4, 4, 0, None);
 
         for run in 0..200usize {
             let len = rng.range(1, 20) as usize;
@@ -843,7 +926,7 @@ mod tests {
             let use_two_phase = run.is_multiple_of(2);
             let mut s = make_render_stepper(run % 4, BridgeMode::Required, 5_000);
 
-            assert_eq!(s.on_paint(4, 4, &valid_buf), StepperAction::None);
+            assert_eq!(s.on_paint(4, 5, &stray_paint), StepperAction::None);
             assert_eq!(s.frame_counter, 0);
 
             if run % 4 < 2 {
@@ -887,7 +970,7 @@ mod tests {
                         .1,
                     StepperAction::None
                 );
-                assert_eq!(s.on_paint(4, 4, &valid_buf), StepperAction::None);
+                assert_eq!(s.on_paint(4, 5, &stray_paint), StepperAction::None);
 
                 if use_two_phase {
                     assert_eq!(
@@ -895,13 +978,13 @@ mod tests {
                             .1,
                         StepperAction::CommitBeginFrame
                     );
-                    assert_eq!(s.on_paint(4, 4, &valid_buf), StepperAction::None);
+                    assert_eq!(s.on_paint(4, 5, &stray_paint), StepperAction::None);
                     assert_eq!(
                         s.on_console_message(false, &format!("__CEF_FRAME_COMMIT__:{f}"))
                             .1,
                         StepperAction::CommitBeginFrame
                     );
-                    assert_eq!(s.on_paint(4, 4, &valid_buf), StepperAction::None);
+                    assert_eq!(s.on_paint(4, 5, &stray_paint), StepperAction::None);
                 }
 
                 assert_eq!(
@@ -911,17 +994,28 @@ mod tests {
                 );
                 assert_eq!(s.state, StepperState::AwaitingPaint { frame: f, slot_id });
 
-                assert_eq!(s.on_paint(4, 4, &valid_buf), StepperAction::None);
+                // A paint carrying an earlier frame's sentinel token must be dropped, leaving
+                // the stepper in AwaitingPaint until the matching token arrives.
+                let stale_frame = if f == 0 { 1 } else { f.wrapping_sub(1) };
+                let stale_token_buf = render_paint_buffer(4, 4, stale_frame, None);
+                assert_eq!(s.on_paint(4, 5, &stale_token_buf), StepperAction::None);
+                assert_eq!(s.state, StepperState::AwaitingPaint { frame: f, slot_id });
+                assert_eq!(s.frame_counter, idx);
+                assert_eq!(s.stale_paint_drops, idx as u64 + 1);
+
+                let matching_paint = render_paint_buffer(4, 4, f, None);
+                assert_eq!(s.on_paint(4, 5, &matching_paint), StepperAction::None);
                 assert_eq!(s.state, StepperState::Idle);
                 assert_eq!(s.frame_counter, idx + 1);
+                assert_eq!(s.stale_paint_drops, idx as u64 + 1);
             }
         }
     }
 
-    /// Regression Test (Instruction #3): Preserves exact 80ms initial + 150ms periodic retry cadence
-    /// for BOTH `Seeking` (`CommitBeginFrame`) and `AwaitingPaint` (`FallbackInvalidate`).
+    /// Regression Test: 1500ms initial + 1000ms periodic retry cadence for BOTH `Seeking`
+    /// (`CommitBeginFrame`) and `AwaitingPaint` (`FallbackInvalidate`).
     #[test]
-    fn prop_periodic_retry_80ms_then_150ms_for_seeking_and_awaiting_paint() {
+    fn prop_periodic_retry_1500ms_then_1000ms_for_seeking_and_awaiting_paint() {
         let mut s = make_render_stepper(0, BridgeMode::Required, 30_000);
         s.on_load_end();
         s.on_console_message(false, "__CEF_BRIDGE_READY__");
@@ -934,38 +1028,137 @@ mod tests {
             }
         );
 
-        // Before 80ms -> no retry.
-        s.last_retry_at = Instant::now() - Duration::from_millis(40);
+        // Before 1500ms -> no retry.
+        s.last_retry_at = Instant::now() - Duration::from_millis(1000);
         assert_eq!(s.tick(), StepperAction::None);
 
-        // At >= 80ms -> first CommitBeginFrame retry.
-        s.last_retry_at = Instant::now() - Duration::from_millis(85);
+        // At >= 1500ms -> first CommitBeginFrame retry.
+        s.last_retry_at = Instant::now() - Duration::from_millis(1510);
         assert_eq!(s.tick(), StepperAction::CommitBeginFrame);
         assert_eq!(s.retry_count, 1);
 
-        // Next retry requires 150ms (100ms is NOT enough).
-        s.last_retry_at = Instant::now() - Duration::from_millis(100);
+        // Next retry requires 1000ms (500ms is NOT enough).
+        s.last_retry_at = Instant::now() - Duration::from_millis(500);
         assert_eq!(s.tick(), StepperAction::None);
-        s.last_retry_at = Instant::now() - Duration::from_millis(155);
+        s.last_retry_at = Instant::now() - Duration::from_millis(1010);
         assert_eq!(s.tick(), StepperAction::CommitBeginFrame);
         assert_eq!(s.retry_count, 2);
 
-        // Transition to AwaitingPaint resets retry_count to 0 -> 80ms then 150ms FallbackInvalidate.
+        // Transition to AwaitingPaint resets retry_count to 0 -> 1500ms then 1000ms FallbackInvalidate.
         assert_eq!(
             s.on_console_message(false, "__CEF_FRAME_READY__:15").1,
             StepperAction::TriggerPaint
         );
         assert_eq!(s.retry_count, 0);
 
-        s.last_retry_at = Instant::now() - Duration::from_millis(85);
+        s.last_retry_at = Instant::now() - Duration::from_millis(1510);
         assert_eq!(s.tick(), StepperAction::FallbackInvalidate);
         assert_eq!(s.retry_count, 1);
 
-        s.last_retry_at = Instant::now() - Duration::from_millis(100);
+        s.last_retry_at = Instant::now() - Duration::from_millis(500);
         assert_eq!(s.tick(), StepperAction::None);
-        s.last_retry_at = Instant::now() - Duration::from_millis(155);
+        s.last_retry_at = Instant::now() - Duration::from_millis(1010);
         assert_eq!(s.tick(), StepperAction::FallbackInvalidate);
         assert_eq!(s.retry_count, 2);
+    }
+
+    /// Stale OnPaint with an old frame token is dropped until the matching token arrives.
+    #[test]
+    fn stale_on_paint_with_old_token_is_dropped_until_matching_token_arrives() {
+        let mut s = make_render_stepper(0, BridgeMode::Required, 5_000);
+        s.on_load_end();
+        s.on_console_message(false, "__CEF_BRIDGE_READY__");
+        s.assign_frame(7, 3);
+        assert_eq!(
+            s.on_console_message(false, "__CEF_FRAME_READY__:7").1,
+            StepperAction::TriggerPaint
+        );
+        assert_eq!(
+            s.state,
+            StepperState::AwaitingPaint {
+                frame: 7,
+                slot_id: 3
+            }
+        );
+
+        // Stale paint from the previous frame (token for frame 6 instead of frame 7).
+        let stale = render_paint_buffer(4, 4, 6, None);
+        assert_eq!(s.on_paint(4, 5, &stale), StepperAction::None);
+        assert_eq!(
+            s.state,
+            StepperState::AwaitingPaint {
+                frame: 7,
+                slot_id: 3
+            }
+        );
+        assert_eq!(s.frame_counter, 0);
+        assert_eq!(s.stale_paint_drops, 1);
+
+        // Unpainted/black sentinel pixel decodes to token 0 and must also be dropped.
+        let black = render_paint_buffer(4, 4, 7, Some(0));
+        assert_eq!(s.on_paint(4, 5, &black), StepperAction::None);
+        assert_eq!(
+            s.state,
+            StepperState::AwaitingPaint {
+                frame: 7,
+                slot_id: 3
+            }
+        );
+        assert_eq!(s.frame_counter, 0);
+        assert_eq!(s.stale_paint_drops, 2);
+
+        // Matching token is accepted and only the logical first width*height pixels are used.
+        let mut matching = render_paint_buffer(4, 4, 7, None);
+        matching[0] = 0xAB; // first logical pixel byte
+        matching[(4 * 4 * 4) - 1] = 0xCD; // last logical pixel byte (alpha)
+        assert_eq!(s.on_paint(4, 5, &matching), StepperAction::None);
+        assert_eq!(s.state, StepperState::Idle);
+        assert_eq!(s.frame_counter, 1);
+        assert_eq!(s.stale_paint_drops, 2);
+    }
+
+    /// `--no-bridge` keeps the plain height and accepts unmarked paints without token checks.
+    #[test]
+    fn bridge_mode_none_uses_plain_height_and_accepts_unmarked_paint() {
+        let mut s = make_render_stepper(0, BridgeMode::None, 5_000);
+        assert_eq!(s.sentinel_rows(), 0);
+        assert_eq!(s.paint_height(), 4);
+        s.on_load_end();
+        assert_eq!(s.state, StepperState::Idle);
+        assert_eq!(s.assign_frame(2, 1), StepperAction::TriggerPaint);
+        assert_eq!(
+            s.state,
+            StepperState::AwaitingPaint {
+                frame: 2,
+                slot_id: 1
+            }
+        );
+        let unmarked = vec![0u8; 4 * 4 * 4];
+        assert_eq!(s.on_paint(4, 4, &unmarked), StepperAction::None);
+        assert_eq!(s.state, StepperState::Idle);
+        assert_eq!(s.frame_counter, 1);
+        assert_eq!(s.stale_paint_drops, 0);
+
+        // Wrong geometry (the sentinel layout) must fail in no-bridge mode.
+        let painted_5_rows = vec![0u8; 4 * 5 * 4];
+        let mut bad = make_render_stepper(0, BridgeMode::None, 5_000);
+        bad.on_load_end();
+        bad.assign_frame(3, 0);
+        assert_eq!(bad.on_paint(4, 5, &painted_5_rows), StepperAction::AbortAll);
+    }
+
+    #[test]
+    fn frame_sentinel_token_is_nonzero_24bit_and_decodes_bgra() {
+        assert_eq!(frame_sentinel_token(0), 1);
+        assert_eq!(frame_sentinel_token(0xFFFFFE), 0xFFFFFF);
+        assert_eq!(frame_sentinel_token(0xFFFFFF), 1);
+        for frame in [0u32, 1, 2, 15, 0x1234, 0xFFFFFD] {
+            let token = frame_sentinel_token(frame);
+            assert!((1..=FRAME_TOKEN_MASK).contains(&token));
+            let pixel = sentinel_pixel_bgra(token);
+            assert_eq!(sentinel_token_from_bgra(&pixel), Some(token));
+        }
+        assert_eq!(sentinel_token_from_bgra(&[1, 2, 3]), None);
     }
 
     /// Regression Test (Instruction #3): Per-state `FRAME_TIMEOUT` messages distinguish

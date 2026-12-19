@@ -14,6 +14,92 @@
   const nativeLog = console.log.bind(console);
   const nativeError = console.error.bind(console);
   const active2dContexts = new Set();
+
+  // Bridge mode reserves one extra OSR row for the per-frame token sentinel. Hide that row from
+  // responsive scene code while still allowing the fixed sentinel element to target it.
+  const SENTINEL_ROWS = 1;
+  const findPropertyGetter = (obj, prop) => {
+    let cur = obj;
+    while (cur) {
+      const desc = Object.getOwnPropertyDescriptor(cur, prop);
+      if (desc && typeof desc.get === "function") return desc.get;
+      cur = Object.getPrototypeOf(cur);
+    }
+    return null;
+  };
+  const nativeInnerHeightGetter = findPropertyGetter(window, "innerHeight");
+  const nativeViewportHeight = () => {
+    if (nativeInnerHeightGetter) {
+      try {
+        const value = Number(nativeInnerHeightGetter.call(window));
+        if (Number.isFinite(value)) return value;
+      } catch (_) {}
+    }
+    return Number(window.innerHeight) || 0;
+  };
+  if (nativeInnerHeightGetter) {
+    const innerHeightDescriptor = {
+      configurable: true,
+      enumerable: true,
+      get() {
+        return Math.max(0, Math.round(nativeViewportHeight()) - SENTINEL_ROWS);
+      },
+    };
+    try {
+      Object.defineProperty(window, "innerHeight", innerHeightDescriptor);
+    } catch (_) {
+      if (typeof Window !== "undefined") {
+        try {
+          Object.defineProperty(Window.prototype, "innerHeight", innerHeightDescriptor);
+        } catch (_) {}
+      }
+    }
+  }
+
+  let frameSentinel = null;
+  const setImportantStyle = (el, prop, value) => {
+    el.style.setProperty(prop, value, "important");
+  };
+  const frameSentinelToken = (frame) => {
+    return ((((frame >>> 0) + 1) & 0xFFFFFF) || 1) >>> 0;
+  };
+  const paintFrameSentinel = (frame) => {
+    const root = document.body || document.documentElement;
+    if (!root) return;
+    if (!frameSentinel || !frameSentinel.isConnected) {
+      frameSentinel = document.createElement("div");
+      frameSentinel.setAttribute("aria-hidden", "true");
+      frameSentinel.setAttribute("data-cef-rs-frame-sentinel", "1");
+      root.appendChild(frameSentinel);
+    }
+    const token = frameSentinelToken(frame);
+    const r = token & 0xFF;
+    const g = (token >>> 8) & 0xFF;
+    const b = (token >>> 16) & 0xFF;
+    const top = Math.max(0, Math.round(nativeViewportHeight()) - SENTINEL_ROWS);
+    setImportantStyle(frameSentinel, "position", "fixed");
+    setImportantStyle(frameSentinel, "left", "0px");
+    setImportantStyle(frameSentinel, "top", `${top}px`);
+    setImportantStyle(frameSentinel, "width", "1px");
+    setImportantStyle(frameSentinel, "height", "1px");
+    setImportantStyle(frameSentinel, "min-width", "0");
+    setImportantStyle(frameSentinel, "min-height", "0");
+    setImportantStyle(frameSentinel, "max-width", "1px");
+    setImportantStyle(frameSentinel, "max-height", "1px");
+    setImportantStyle(frameSentinel, "padding", "0");
+    setImportantStyle(frameSentinel, "margin", "0");
+    setImportantStyle(frameSentinel, "border", "0");
+    setImportantStyle(frameSentinel, "box-shadow", "none");
+    setImportantStyle(frameSentinel, "transform", "none");
+    setImportantStyle(frameSentinel, "opacity", "1");
+    setImportantStyle(frameSentinel, "visibility", "visible");
+    setImportantStyle(frameSentinel, "display", "block");
+    setImportantStyle(frameSentinel, "pointer-events", "none");
+    setImportantStyle(frameSentinel, "z-index", "2147483647");
+    setImportantStyle(frameSentinel, "background-color", `rgb(${r}, ${g}, ${b})`);
+    frameSentinel.setAttribute("data-cef-rs-frame", String(frame));
+  };
+
   let damageSentinel = null;
   let damageToggle = false;
   const markCompositorDamage = () => {
@@ -109,6 +195,7 @@
           } catch (_) {}
         }
         markCompositorDamage();
+        paintFrameSentinel(frame);
         if (document.documentElement) void document.documentElement.offsetHeight;
         // Mandatory 2-phase Blink/Viz commit barrier for ALL scenes (WebGL + DOM + 2D Canvas).
         // Guarantees Blink commits both DOM and WebGL texture mailbox to Viz before TriggerPaint.

@@ -86,6 +86,9 @@ pub fn dispatch_action(
         }
         StepperAction::FallbackInvalidate => {
             if let Some(host) = browser.and_then(|b| b.host()) {
+                // Re-assert view damage before the external BeginFrame; a paint consumed while
+                // still Seeking leaves no pending damage for a bare BeginFrame to flush.
+                host.invalidate(PaintElementType::VIEW);
                 host.send_external_begin_frame();
             }
         }
@@ -131,14 +134,24 @@ wrap_render_handler! {
         fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
             if let Some(r) = rect {
                 let s = self.stepper.lock().unwrap();
-                *r = Rect { x: 0, y: 0, width: s.width as i32, height: s.height as i32 };
+                *r = Rect {
+                    x: 0,
+                    y: 0,
+                    width: s.width as i32,
+                    height: s.paint_height() as i32,
+                };
             }
         }
 
         fn screen_info(&self, _browser: Option<&mut Browser>, screen_info: Option<&mut ScreenInfo>) -> i32 {
             let Some(info) = screen_info else { return 0 };
             let s = self.stepper.lock().unwrap();
-            let bounds = Rect { x: 0, y: 0, width: s.width as i32, height: s.height as i32 };
+            let bounds = Rect {
+                x: 0,
+                y: 0,
+                width: s.width as i32,
+                height: s.paint_height() as i32,
+            };
             info.device_scale_factor = 1.0;
             info.rect = bounds.clone();
             info.available_rect = bounds;
