@@ -90,6 +90,19 @@ download_via_curl() {
     return 1
   fi
 
+  # Official CEF minimal archives keep binaries under Release/ and assets under Resources/.
+  # Flatten them into the CEF root so the layout matches export-cef-dir (and cef-dll-sys lookup).
+  if [ -f "${extracted}/Release/libcef.so" ]; then
+    echo "Flattening CEF Release/ and Resources/ assets into ${extracted}..." >&2
+    if [ -d "${extracted}/Release" ]; then
+      cp -a "${extracted}/Release/." "${extracted}/"
+    fi
+    if [ -d "${extracted}/Resources" ]; then
+      cp -a "${extracted}/Resources/." "${extracted}/"
+    fi
+    rm -rf "${extracted}/Release" "${extracted}/Resources"
+  fi
+
   for required in libcef.so include/cef_api_versions.h; do
     if [ ! -f "${extracted}/${required}" ]; then
       echo "ERROR: extracted CEF archive is missing ${required}" >&2
