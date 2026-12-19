@@ -66,14 +66,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cef/linux64
-          key: cef-linux64-158.1.1
+          key: cef-linux64-158.1.1-stripped
 
       - name: Download CEF binaries
         if: steps.cache-cef.outputs.cache-hit != 'true'
         run: |
           chmod +x scripts/download-cef.sh
           ./scripts/download-cef.sh .cef/linux64
-          strip --strip-debug .cef/linux64/libcef.so || true
 
       - name: Build & test cef-rs-worker
         env:
