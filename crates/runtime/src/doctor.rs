@@ -1,4 +1,5 @@
 use cef_rs_core::{ErrorCode, StructuredError};
+use cef_rs_encoder::detected_hw_encoder_name;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,16 @@ pub struct DoctorReport {
     pub cpu_cores: usize,
     pub missing_shared_libs: Vec<String>,
     pub backends: Vec<String>,
+    /// Hardware H.264 encoder that passed the active encode probe (`h264_nvenc`, `h264_vaapi`,
+    /// `h264_amf`, `h264_qsv`, `h264_videotoolbox`), or `null` when falling back to `libx264`.
+    #[serde(default)]
+    pub detected_hw_encoder: Option<String>,
+    /// GPU device nodes detected (for example `/dev/nvidia0`, `/dev/dri/renderD128`, `/dev/dxg`).
+    #[serde(default)]
+    pub gpu_devices: Vec<String>,
+    /// Suggested CEF/Chromium rendering backend for this environment.
+    #[serde(default)]
+    pub recommended_backend: String,
 }
 
 pub fn prepend_ld_library_path(cef_dir: &Path) -> String {
@@ -69,19 +80,29 @@ pub fn run_doctor(explicit_cef_dir: Option<&Path>) -> (DoctorReport, Option<Stru
     let cef_worker_path = locate_worker_binary();
     let cef_dir = resolve_cef_dir(explicit_cef_dir);
 
-    let ((ffmpeg_version, has_libx264, has_nvenc), (missing_shared_libs, cef_version), backends) =
-        thread::scope(|scope| {
-            let ffmpeg = scope.spawn(probe_ffmpeg);
-            let cef = scope.spawn(|| probe_cef(cef_worker_path.as_deref(), cef_dir.as_deref()));
-            let backends = scope.spawn(detect_backends);
-            (
-                ffmpeg.join().unwrap_or((None, false, false)),
-                cef.join().unwrap_or((Vec::new(), None)),
-                backends
-                    .join()
-                    .unwrap_or_else(|_| vec!["cpu-swiftshader".to_string()]),
-            )
-        });
+    let (
+        (ffmpeg_version, has_libx264, has_nvenc),
+        (missing_shared_libs, cef_version),
+        (gpu_devices, backends, recommended_backend),
+        detected_hw_encoder,
+    ) = thread::scope(|scope| {
+        let ffmpeg = scope.spawn(probe_ffmpeg);
+        let cef = scope.spawn(|| probe_cef(cef_worker_path.as_deref(), cef_dir.as_deref()));
+        let gpu = scope.spawn(detect_gpu_environment);
+        let hw = scope.spawn(|| detected_hw_encoder_name().map(str::to_string));
+        (
+            ffmpeg.join().unwrap_or((None, false, false)),
+            cef.join().unwrap_or((Vec::new(), None)),
+            gpu.join().unwrap_or_else(|_| {
+                (
+                    Vec::new(),
+                    vec!["cpu-swiftshader".to_string()],
+                    "cpu-swiftshader".to_string(),
+                )
+            }),
+            hw.join().unwrap_or(None),
+        )
+    });
 
     let report = DoctorReport {
         cef_version: cef_version.clone(),
@@ -92,6 +113,9 @@ pub fn run_doctor(explicit_cef_dir: Option<&Path>) -> (DoctorReport, Option<Stru
         cpu_cores,
         missing_shared_libs: missing_shared_libs.clone(),
         backends,
+        detected_hw_encoder,
+        gpu_devices,
+        recommended_backend,
     };
 
     if ffmpeg_version.is_none() || !has_libx264 {
@@ -200,16 +224,76 @@ fn probe_cef(worker: Option<&Path>, cef_dir: Option<&Path>) -> (Vec<String>, Opt
     (missing_set.into_iter().collect(), None)
 }
 
-fn detect_backends() -> Vec<String> {
+fn gpu_device_file_name(path: &str) -> &str {
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+}
+
+/// Classifies detected GPU nodes into available CEF backends and a recommended backend.
+/// WSL2 `/dev/dxg` exposes D3D12 paravirtualization and is therefore recommended with Vulkan
+/// (Mesa Dozen/dzn) rather than EGL.
+fn classify_gpu_devices(devices: &[String]) -> (Vec<String>, String) {
+    let has_dri_render = devices
+        .iter()
+        .any(|path| gpu_device_file_name(path).starts_with("renderD"));
+    let has_nvidia = devices
+        .iter()
+        .any(|path| gpu_device_file_name(path).starts_with("nvidia"));
+    let has_dxg = devices
+        .iter()
+        .any(|path| gpu_device_file_name(path) == "dxg");
+    let has_gpu = has_dri_render || has_nvidia || has_dxg;
+
     let mut backends = vec!["cpu-swiftshader".to_string()];
-    if Path::new("/dev/dri/renderD128").exists()
-        || count_nvidia_gpus() > 0
-        || Path::new("/dev/nvidiactl").exists()
-    {
+    if has_gpu {
         backends.push("gpu-vulkan".to_string());
+    }
+    if has_dri_render || has_nvidia {
         backends.push("gpu-egl".to_string());
     }
-    backends
+    let recommended = if has_gpu {
+        "gpu-vulkan".to_string()
+    } else {
+        "cpu-swiftshader".to_string()
+    };
+    (backends, recommended)
+}
+
+/// Scans `<dev_root>` for GPU device nodes; separated from `/dev` for deterministic unit tests.
+fn detect_gpu_devices_from(dev_root: &Path) -> Vec<String> {
+    let mut devices = BTreeSet::new();
+    for idx in 0..16 {
+        let path = dev_root.join(format!("nvidia{idx}"));
+        if path.exists() {
+            devices.insert(path.to_string_lossy().into_owned());
+        }
+    }
+    let nvidiactl = dev_root.join("nvidiactl");
+    if nvidiactl.exists() {
+        devices.insert(nvidiactl.to_string_lossy().into_owned());
+    }
+    let dri_dir = dev_root.join("dri");
+    if let Ok(entries) = std::fs::read_dir(&dri_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("renderD") {
+                devices.insert(entry.path().to_string_lossy().into_owned());
+            }
+        }
+    }
+    let dxg = dev_root.join("dxg");
+    if dxg.exists() {
+        devices.insert(dxg.to_string_lossy().into_owned());
+    }
+    devices.into_iter().collect()
+}
+
+fn detect_gpu_environment() -> (Vec<String>, Vec<String>, String) {
+    let devices = detect_gpu_devices_from(Path::new("/dev"));
+    let (backends, recommended) = classify_gpu_devices(&devices);
+    (devices, backends, recommended)
 }
 
 fn probe_ldd(target: &Path, cef_dir: &Path) -> Vec<String> {
@@ -239,4 +323,73 @@ fn probe_worker_cef_version(worker: &Path, cef_dir: &Path) -> Option<String> {
     }
     let val: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
     val.get("cef_version")?.as_str().map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_node_detection_and_backend_recommendation_cover_linux_and_wsl2() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("dri")).unwrap();
+        for name in ["nvidia0", "dri/renderD128", "dri/renderD129", "dxg"] {
+            std::fs::write(root.path().join(name), b"").unwrap();
+        }
+        let devices = detect_gpu_devices_from(root.path());
+        let names: Vec<String> = devices
+            .iter()
+            .map(|p| gpu_device_file_name(p).to_string())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["renderD128", "renderD129", "dxg", "nvidia0"],
+            "devices={devices:?}"
+        );
+        let (backends, recommended) = classify_gpu_devices(&devices);
+        assert_eq!(backends, vec!["cpu-swiftshader", "gpu-vulkan", "gpu-egl"]);
+        assert_eq!(recommended, "gpu-vulkan");
+
+        // WSL2 paravirtualized GPU only exposes /dev/dxg: recommend Vulkan, no EGL claim.
+        let (wsl_backends, wsl_recommended) = classify_gpu_devices(&["/dev/dxg".to_string()]);
+        assert_eq!(wsl_backends, vec!["cpu-swiftshader", "gpu-vulkan"]);
+        assert_eq!(wsl_recommended, "gpu-vulkan");
+
+        // AMD/Intel iGPU native Linux via DRM render node.
+        let (igpu_backends, igpu_recommended) =
+            classify_gpu_devices(&["/dev/dri/renderD128".to_string()]);
+        assert_eq!(
+            igpu_backends,
+            vec!["cpu-swiftshader", "gpu-vulkan", "gpu-egl"]
+        );
+        assert_eq!(igpu_recommended, "gpu-vulkan");
+
+        // No GPU: CPU SwiftShader only.
+        let (cpu_backends, cpu_recommended) = classify_gpu_devices(&[]);
+        assert_eq!(cpu_backends, vec!["cpu-swiftshader"]);
+        assert_eq!(cpu_recommended, "cpu-swiftshader");
+    }
+
+    #[test]
+    fn doctor_report_serializes_gpu_and_hw_encoder_fields() {
+        let report = DoctorReport {
+            cef_version: Some("158.0.7".to_string()),
+            cef_worker_path: None,
+            ffmpeg_version: Some("ffmpeg 6.1.1".to_string()),
+            has_libx264: true,
+            has_nvenc: false,
+            cpu_cores: 8,
+            missing_shared_libs: Vec::new(),
+            backends: vec!["cpu-swiftshader".to_string()],
+            detected_hw_encoder: None,
+            gpu_devices: vec!["/dev/dri/renderD128".to_string()],
+            recommended_backend: "cpu-swiftshader".to_string(),
+        };
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["detected_hw_encoder"], serde_json::Value::Null);
+        assert_eq!(value["gpu_devices"][0], "/dev/dri/renderD128");
+        assert_eq!(value["recommended_backend"], "cpu-swiftshader");
+        assert_eq!(value["has_nvenc"], false);
+        assert_eq!(value["has_libx264"], true);
+    }
 }

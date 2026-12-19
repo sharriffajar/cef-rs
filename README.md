@@ -8,12 +8,12 @@ Deterministic, AI-first headless video renderer for Three.js, WebGL2, and Remoti
 
 - **`cef-rs-renderer`** (`crates/cli`, `crates/mcp`, `crates/runtime`, `crates/encoder`, `crates/core`): Pure-Rust CLI, `doctor`, bounded round-robin `FrameDispatcher`, `memfd` shared-memory ring buffer manager, and `stdio` Model Context Protocol (MCP) server (**zero `libcef` or `libav*` linkage**).
 - **`cef-rs-worker`** (`crates/cef-worker`): Single shared multi-tab CEF OSR process (`--tabs N`) executing `cef::execute_process` on entry, deterministic host-driven frame stepping (`external_begin_frame_enabled = 1`), and zero-disk `OnPaint` BGRA writes directly into parent-owned `memfd` slots.
-- **External `ffmpeg`**: Single central external subprocess receiving in-order BGRA frames over `stdin` and muxing optional audio in one pass (no disk chunking or concat).
+- **External `ffmpeg`**: Single central external subprocess receiving in-order BGRA frames over `stdin`, encoding with an active-probed hardware H.264 encoder when available (`h264_nvenc`, `h264_vaapi`, `h264_amf`, `h264_qsv`, `h264_videotoolbox`) and falling back safely to `libx264`, plus optional AAC audio mux in one pass (no disk chunking or concat).
 
 ## Scope
 
 - **Phase 1 (Default — CPU-Only via ANGLE SwiftShader):** Linux `x86_64` headless (`Ubuntu 24.04 LTS`, zero X11/Xvfb required). Supports vanilla Three.js / WebGL2 scenes via `window.__RENDER_BRIDGE__` and Remotion compositions via `js-bridge/remotion-adapter.js` (`delayRender`/`continueRender` handle draining).
-- **Phase 2 (GPU-Ready Architecture):** Hardware WebGL backends (`gpu-vulkan`, `gpu-egl`, `gpu-d3d11`, `gpu-metal`) with automatic NVENC fallback to `libx264` in `ffmpeg_pipe`.
+- **Phase 2 (GPU-Ready Architecture):** Hardware WebGL backends (`gpu-vulkan`, `gpu-egl`, `gpu-d3d11`, `gpu-metal`) with multi-vendor hardware H.264 auto-probe (`h264_nvenc`, `h264_vaapi`, `h264_amf`, `h264_qsv`, `h264_videotoolbox`) and safe `libx264` fallback in `ffmpeg_pipe`.
 
 ## Quick Start (Download from GitHub Releases)
 
@@ -57,6 +57,64 @@ cargo test --release -p cef-rs-worker
 # 3. Verify environment
 ./target/release/cef-rs-renderer doctor --cef-dir "$CEF_PATH" --json
 ```
+
+## GPU Backends & WSL2 (AMD / Intel / NVIDIA)
+
+`cef-rs-renderer --backend gpu-vulkan` (preferred) or `--backend gpu-egl` enables hardware WebGL/ANGLE rendering. When a GPU backend is selected (or `CEF_RS_HW_ENCODER` explicitly names an encoder), the encoder runs a one-frame active `lavfi -> -f null -` probe once per process and silently falls back to `libx264` if no driver/encoder works.
+
+Encoder priority by OS:
+- **Linux:** `h264_nvenc` → `h264_vaapi` (AMD/Intel via `/dev/dri/renderD128`, with `-vaapi_device` and `format=nv12,hwupload`) → `h264_qsv` → `libx264`
+- **Windows:** `h264_nvenc` → `h264_amf` → `h264_qsv` → `libx264`
+- **macOS:** `h264_videotoolbox` → `libx264`
+
+Override for benchmarks/debugging: `CEF_RS_HW_ENCODER=auto|off|nvenc|vaapi|amf|qsv|videotoolbox` (aliases such as `h264_nvenc` are accepted; unknown values behave like `auto`). `CEF_RS_VAAPI_DEVICE` can select a specific DRM render node. `doctor --json` reports `detected_hw_encoder`, `gpu_devices`, `recommended_backend`, and legacy `has_nvenc`. On Linux with no GPU device nodes (`/dev/nvidia*`, `/dev/dri/renderD*`, `/dev/dxg`), the active probe is skipped immediately so `doctor` stays fast without setting `CEF_RS_HW_ENCODER=off`.
+
+### Native Linux (Ubuntu 24.04)
+
+```bash
+# Mesa Vulkan + VA-API runtime/tools (AMD/Intel iGPU/dGPU)
+sudo apt-get install -y mesa-vulkan-drivers vulkan-tools vainfo libva2 libva-drm2
+# AMD VA-API: mesa-va-drivers (usually installed with Mesa); Intel: intel-media-va-driver
+sudo apt-get install -y mesa-va-drivers intel-media-va-driver || true
+# Ensure ffmpeg was built with the needed encoders (nvenc/vaapi/qsv); libx264 is the fallback
+ffmpeg -hide_banner -encoders | grep -E 'h264_(nvenc|vaapi|qsv)|libx264'
+
+vainfo                         # VA-API driver check
+vulkaninfo --summary           # Vulkan device check
+./cef-rs-renderer doctor --cef-dir "$CEF_PATH" --json
+
+./cef-rs-renderer render --url "file://$PWD/js-bridge/test-scene.html" \
+  --allow-file-root "$PWD/js-bridge" --width 1920 --height 1080 --fps 30 --total-frames 120 \
+  --backend gpu-vulkan --workers 2 --output /tmp/gpu.mp4 --cef-dir "$CEF_PATH" --overwrite --json
+```
+
+If `doctor --json` shows `gpu_devices` containing `/dev/dri/renderD*` or `/dev/nvidia*`, start with `--backend gpu-vulkan`; use `gpu-egl` only if the Vulkan/ANGLE path is unavailable. NVIDIA containers/hosts need the NVIDIA driver and `nvidia-container-toolkit` (or host driver exposure) so `/dev/nvidia*` is visible.
+
+### WSL2 (Windows 11 + WSLg / GPU paravirtualization)
+
+1. Install the current **Windows** GPU driver on the host (NVIDIA/AMD/Intel WSL-enabled driver), reboot, then confirm the device is exposed inside WSL:
+   ```bash
+   ls -l /dev/dxg /dev/dri/renderD* 2>/dev/null
+   ```
+   `/dev/dxg` is the WSL2 D3D12 paravirtualization node (recommended backend: **`gpu-vulkan`** via Mesa Dozen/dzn); many setups also expose `/dev/dri/renderD128` for Mesa/EGL/VA-API.
+2. Inside WSL Ubuntu install the userspace Mesa/VA-API/Vulkan packages and tools:
+   ```bash
+   sudo apt-get update
+   sudo apt-get install -y mesa-vulkan-drivers mesa-va-drivers vainfo vulkan-tools \
+     libva2 libva-drm2 ffmpeg
+   ```
+3. Verify and select:
+   ```bash
+   vainfo
+   vulkaninfo --summary
+   ./cef-rs-renderer doctor --cef-dir "$CEF_PATH" --json
+   # If gpu_devices contains /dev/dxg, --backend gpu-vulkan is recommended.
+   # If /dev/dri/renderD128 is present, --backend gpu-egl is also available.
+   ./cef-rs-renderer render ... --backend gpu-vulkan --cef-dir "$CEF_PATH"
+   ```
+4. Hardware H.264 in WSL follows the Linux order (`h264_nvenc` → `h264_vaapi` → `h264_qsv` → `libx264`). Ensure the WSL `ffmpeg` build includes the relevant encoder; if the active probe fails, rendering continues automatically with `libx264`.
+
+**Native Windows/macOS note:** the FFmpeg encoder command planner covers `h264_amf`/`h264_qsv`/`h264_nvenc` (Windows) and `h264_videotoolbox` (macOS), but the current IPC/shared-memory/process-supervision layer remains Unix/Linux (see the portability audit in the project notes); native `.exe`/`.app` IPC porting is not part of this change.
 
 ## Robustness Testing (Colab / Kaggle)
 
