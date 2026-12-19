@@ -62,6 +62,12 @@ cargo test --release -p cef-rs-worker
 
 Heavy build and robustness testing is intended for hosted notebooks rather than small VPS disks. Open `notebooks/robustness_colab.ipynb` in Colab or Kaggle; it installs dependencies, downloads CEF, builds release binaries, and runs `scripts/robustness-suite.py` (preview determinism, multi-worker MP4 matrices, 1080p, Remotion fixture, audio mux, SSRF/loopback/JS/timeout failures, and MCP cancellation cleanup). Reports are written as `robustness-report.json` and `robustness-report.md` under the notebook work directory.
 
+## Container, Proxy, and Disk Notes
+
+- **CEF download behind an HTTPS proxy / custom CA:** `scripts/download-cef.sh` first tries `export-cef-dir`, then falls back to `curl` using the system CA bundle and standard `HTTPS_PROXY`/`SSL_CERT_FILE` settings. The fallback downloads the pinned CEF `158.0.7` minimal archive, verifies its SHA-1, extracts it, writes `archive.json`, and validates `include/cef_api_versions.h` before use. Override both `CEF_ARCHIVE_URL` and `CEF_ARCHIVE_SHA1` together when using an internal mirror.
+- **Disk usage:** the unstripped `libcef.so` from the minimal CEF archive is about **1.4 GB**; `.cef/linux64` plus the copy `cef-dll-sys` places under `target/` can require **4–5 GB free** during a source build. `scripts/download-cef.sh` runs `strip --strip-unneeded` on `libcef.so` by default (reduces it to roughly 270 MB here); set `CEF_SKIP_STRIP=1` only for debugging. GitHub Release archives do not bundle CEF, so end users download it once at install time.
+- **D-Bus stderr noise in containers:** Chromium may emit `ERROR:dbus/...` lines when no D-Bus daemon is present. `cef-rs-renderer` filters those known D-Bus lines from worker stderr while forwarding all other worker diagnostics; stdout progress JSON remains clean.
+
 ## Usage Examples
 
 ```bash
@@ -100,6 +106,7 @@ Exposed MCP tools: `doctor`, `render_frame`, `start_render_job`, `get_render_sta
 - **MCP output confinement:** always pass `--allowed-dir <directory>` when launching `cef-rs-renderer mcp`. Without it, output and audio paths anywhere writable by the server user are accepted.
 - **CEF sandbox:** `cef-rs-worker` runs Chromium with `no_sandbox = 1` because headless OSR containers typically lack the required sandbox namespaces. Treat scenes as trusted content and run the renderer as a dedicated unprivileged user/container when processing untrusted input.
 - **E2E verification:** `scripts/ci-smoke.sh <renderer-bin> <cef-dir> <scene-dir>` checks repeated preview hashes, decodes two multi-worker MP4 renders, asserts the decoded frame count, and verifies non-blank pixels. CI runs it for every push.
+- **Container stderr filtering:** expected Chromium D-Bus errors (`ERROR:dbus/...`) are dropped from worker stderr; all other worker diagnostics are forwarded unchanged, and progress JSON on the dedicated IPC pipe is never affected.
 
 ## Deterministic Exit Codes
 

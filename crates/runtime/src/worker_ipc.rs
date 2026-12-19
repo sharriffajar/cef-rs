@@ -321,6 +321,35 @@ fn create_pipe() -> RenderResult<(i32, i32)> {
     Ok((fds[0], fds[1]))
 }
 
+const FILTERED_WORKER_STDERR_MARKERS: &[&str] =
+    &["ERROR:dbus/", "dbus/bus.cc", "dbus/object_proxy.cc"];
+
+/// Returns false for expected Chromium D-Bus noise emitted in containers without a D-Bus daemon.
+pub(crate) fn should_forward_worker_stderr_line(line: &str) -> bool {
+    !FILTERED_WORKER_STDERR_MARKERS
+        .iter()
+        .any(|marker| line.contains(marker))
+}
+
+fn filter_worker_stderr<R: BufRead, W: Write>(mut reader: R, mut writer: W) {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&line);
+                if should_forward_worker_stderr_line(&text) {
+                    if writer.write_all(&line).is_err() {
+                        break;
+                    }
+                    let _ = writer.flush();
+                }
+            }
+        }
+    }
+}
+
 pub fn spawn_worker(spec: &WorkerSpawnSpec) -> RenderResult<WorkerProcess> {
     let cache_dir = tempfile::Builder::new()
         .prefix("cef-w-")
@@ -395,7 +424,7 @@ pub fn spawn_worker(spec: &WorkerSpawnSpec) -> RenderResult<WorkerProcess> {
 
     cmd.env("LD_LIBRARY_PATH", prepend_ld_library_path(&spec.cef_dir))
         .stdin(Stdio::null())
-        .stderr(Stdio::inherit());
+        .stderr(Stdio::piped());
     for (k, v) in &spec.extra_env {
         cmd.env(k, v);
     }
@@ -451,7 +480,7 @@ pub fn spawn_worker(spec: &WorkerSpawnSpec) -> RenderResult<WorkerProcess> {
         });
     }
 
-    let child = cmd.spawn().map_err(|err| {
+    let mut child = cmd.spawn().map_err(|err| {
         unsafe {
             libc::close(prog_read);
             libc::close(prog_write);
@@ -481,6 +510,16 @@ pub fn spawn_worker(spec: &WorkerSpawnSpec) -> RenderResult<WorkerProcess> {
         if let Some((cmd_read, _)) = cmd_pipe {
             libc::close(cmd_read);
         }
+    }
+
+    // Keep worker stderr forwarded to the parent, but drop noisy Chromium D-Bus errors that are
+    // expected in containers without a D-Bus daemon. stdout/progress IPC is a separate pipe.
+    if let Some(stderr) = child.stderr.take() {
+        let _ = std::thread::Builder::new()
+            .name("cef-worker-stderr".to_string())
+            .spawn(move || {
+                filter_worker_stderr(BufReader::new(stderr), std::io::stderr());
+            });
     }
 
     let pgid = child.id() as i32;
@@ -530,5 +569,16 @@ mod tests {
         let garbage = parse_worker_message_line("not-json", 9).unwrap_err();
         assert_eq!(garbage.code, ErrorCode::InternalError);
         assert!(garbage.message.contains("line 9"));
+    }
+
+    #[test]
+    fn worker_stderr_filter_drops_dbus_noise_and_preserves_other_bytes() {
+        let input = b"normal worker line\nERROR:dbus/bus.cc:405] Failed to connect to the bus\nERROR:dbus/object_proxy.cc:572] Failed to call method\nwarning: keep me\n\xff\xfe binary\n";
+        let mut out = Vec::new();
+        filter_worker_stderr(std::io::Cursor::new(input), &mut out);
+        assert_eq!(
+            out,
+            b"normal worker line\nwarning: keep me\n\xff\xfe binary\n"
+        );
     }
 }
