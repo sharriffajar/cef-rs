@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="assets/icon.svg" alt="cef-rs icon" width="96" />
+</p>
+
 # cef-rs-renderer
 
 Deterministic, AI-first headless video renderer for Three.js, WebGL2, and Remotion scenes built in Rust on top of Chromium Embedded Framework (CEF) Off-Screen Rendering (OSR).
