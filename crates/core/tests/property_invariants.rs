@@ -339,6 +339,7 @@ fn prop_worker_ipc_ndjson_single_line_lossless_roundtrip() {
             0 => WorkerMessage::WorkerReady {
                 tabs: rng.range(1, 16) as usize,
                 protocol_version: cef_rs_core::WORKER_PROTOCOL_VERSION,
+                caps: Default::default(),
             },
             1 => WorkerMessage::TabReady {
                 tab_id: rng.range(0, 16) as usize,

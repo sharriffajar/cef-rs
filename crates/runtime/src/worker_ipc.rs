@@ -389,12 +389,14 @@ mod tests {
         let ready = serde_json::to_string(&WorkerMessage::WorkerReady {
             tabs: 2,
             protocol_version: WORKER_PROTOCOL_VERSION,
+            caps: Default::default(),
         })
         .unwrap();
         match parse_worker_message_line(&ready, 1).unwrap() {
             WorkerMessage::WorkerReady {
                 tabs,
                 protocol_version,
+                ..
             } => {
                 assert_eq!(tabs, 2);
                 assert_eq!(protocol_version, WORKER_PROTOCOL_VERSION);

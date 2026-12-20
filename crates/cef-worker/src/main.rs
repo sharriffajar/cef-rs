@@ -12,8 +12,8 @@ use cef::{
     LogSeverity, Settings, WindowInfo,
 };
 use cef_rs_core::{
-    expand_preview_paths, ErrorCode, FrameSink, StructuredError, WorkerCommand, WorkerMessage,
-    WORKER_PROTOCOL_VERSION,
+    expand_preview_paths, ActiveCaptureCaps, ErrorCode, FrameSink, StructuredError, WorkerCommand,
+    WorkerMessage, WORKER_PROTOCOL_VERSION,
 };
 use cef_rs_encoder::PngSink;
 use clap::Parser;
@@ -177,6 +177,10 @@ fn main() {
         Some(progress_writer),
         ipc_shutdown,
     )));
+    let capture = match args.capture_config() {
+        Ok(capture) => capture,
+        Err(err) => fail_and_exit(&progress, err),
+    };
     let url = require_arg(
         args.url.clone(),
         "--url",
@@ -297,6 +301,9 @@ fn main() {
         }
         WorkerMode::Probe => unreachable!(),
     }
+    for stepper in steppers.values() {
+        stepper.lock().unwrap().set_capture_config(capture.clone());
+    }
 
     let mut cef_app = WorkerApp::new(args.backend, args.bridge_mode, Arc::clone(&pump_signal));
     let locales_dir = args.cef_dir.join("locales");
@@ -340,10 +347,13 @@ fn main() {
         shared_texture_enabled: 0,
         ..Default::default()
     };
-    let browser_settings = BrowserSettings {
+    let mut browser_settings = BrowserSettings {
         windowless_frame_rate: 240,
         ..Default::default()
     };
+    if capture.transparent {
+        browser_settings.background_color = 0x0000_0000;
+    }
 
     let cef_url = CefString::from(url.as_str());
     let mut clients: Vec<cef::Client> = Vec::with_capacity(tab_count);
@@ -392,9 +402,24 @@ fn main() {
             .send(&WorkerMessage::Error(err.clone()));
         coordinator.request_shutdown();
     } else if args.mode == WorkerMode::Render {
+        let backend_name = steppers
+            .values()
+            .next()
+            .map(|stepper| stepper.lock().unwrap().capture_backend.name())
+            .unwrap_or_else(|| capture.effective_backend_name());
+        let caps = ActiveCaptureCaps {
+            backend: backend_name.to_string(),
+            pix_fmt: capture.expected_pixel_format(),
+            frame_bytes: (args.width as usize)
+                .saturating_mul(args.height as usize)
+                .saturating_mul(4),
+            begin_frame_active: true,
+            fallback_reason: capture.fallback_reason(),
+        };
         progress.lock().unwrap().send(&WorkerMessage::WorkerReady {
             tabs: tab_count,
             protocol_version: WORKER_PROTOCOL_VERSION,
+            caps,
         });
     }
 

@@ -55,6 +55,7 @@ proptest! {
             0 => WorkerMessage::WorkerReady {
                 tabs: a,
                 protocol_version: b,
+                caps: Default::default(),
             },
             1 => WorkerMessage::TabReady { tab_id: a },
             2 => WorkerMessage::FrameReady {

@@ -1,5 +1,6 @@
 use cef_rs_core::{
-    EncoderPreset, EncodingConfig, ErrorCode, FrameSink, RenderResult, StructuredError,
+    AlphaCodec, EncoderPreset, EncodingConfig, ErrorCode, FrameSink, PixelFormat, RenderResult,
+    StructuredError,
 };
 use std::collections::VecDeque;
 use std::io::{BufWriter, Read, Write};
@@ -661,16 +662,129 @@ pub fn build_encoder_plan(
     }
 }
 
-/// Builds a same-directory temporary MP4 path `.{name}.tmp.mp4` for atomic rename on completion.
+/// FFmpeg argument plan for alpha-preserving transparent output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransparentEncoderPlan {
+    pub video_filter: Option<String>,
+    pub encoder_args: Vec<String>,
+    pub output_pix_fmt: Option<&'static str>,
+    pub output_format: Option<&'static str>,
+    pub movflags: bool,
+    pub color_tags: bool,
+    pub update_single_image: bool,
+}
+
+/// Builds the alpha-preserving encoder arguments for each supported `--transparent` codec.
+pub fn build_transparent_encoder_plan(codec: AlphaCodec) -> Option<TransparentEncoderPlan> {
+    match codec {
+        AlphaCodec::Auto => None,
+        AlphaCodec::Vp9 => Some(TransparentEncoderPlan {
+            video_filter: None,
+            encoder_args: vec![
+                "-c:v".into(),
+                "libvpx-vp9".into(),
+                "-auto-alt-ref".into(),
+                "0".into(),
+                "-row-mt".into(),
+                "1".into(),
+            ],
+            output_pix_fmt: Some("yuva420p"),
+            output_format: None,
+            movflags: false,
+            color_tags: true,
+            update_single_image: false,
+        }),
+        AlphaCodec::Prores4444 => Some(TransparentEncoderPlan {
+            video_filter: None,
+            encoder_args: vec![
+                "-c:v".into(),
+                "prores_ks".into(),
+                "-profile:v".into(),
+                "4444".into(),
+                "-alpha_bits".into(),
+                "16".into(),
+                "-vendor".into(),
+                "apl0".into(),
+            ],
+            output_pix_fmt: Some("yuva444p10le"),
+            output_format: None,
+            movflags: true,
+            color_tags: true,
+            update_single_image: false,
+        }),
+        AlphaCodec::Ffv1 => Some(TransparentEncoderPlan {
+            video_filter: None,
+            encoder_args: vec!["-c:v".into(), "ffv1".into(), "-level".into(), "3".into()],
+            output_pix_fmt: Some("bgra"),
+            output_format: None,
+            movflags: false,
+            color_tags: false,
+            update_single_image: false,
+        }),
+        AlphaCodec::RawRgba => Some(TransparentEncoderPlan {
+            video_filter: Some("format=rgba".into()),
+            encoder_args: vec!["-c:v".into(), "rawvideo".into()],
+            output_pix_fmt: Some("rgba"),
+            output_format: Some("rawvideo"),
+            movflags: false,
+            color_tags: false,
+            update_single_image: false,
+        }),
+        AlphaCodec::Png => Some(TransparentEncoderPlan {
+            video_filter: Some("format=rgba".into()),
+            encoder_args: vec!["-c:v".into(), "png".into()],
+            output_pix_fmt: Some("rgba"),
+            output_format: Some("image2"),
+            movflags: false,
+            color_tags: false,
+            update_single_image: true,
+        }),
+    }
+}
+
+/// Builds a same-directory temporary path for atomic rename on completion. MP4 keeps the
+/// historical `.{name}.tmp.mp4` shape; other containers preserve their extension so FFmpeg's
+/// muxer inference (webm/mov/mkv/png/raw) works correctly.
 pub fn temp_output_path_for(output_path: &Path) -> PathBuf {
     let file_name = output_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "output.mp4".to_string());
-    let tmp_name = format!(".{file_name}.tmp.mp4");
+    let extension = output_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("mp4")
+        .to_ascii_lowercase();
+    let tmp_name = if extension == "mp4" {
+        format!(".{file_name}.tmp.mp4")
+    } else {
+        let stem = output_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("output");
+        format!(".{stem}.tmp.{extension}")
+    };
     match output_path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
         _ => PathBuf::from(tmp_name),
+    }
+}
+
+/// Capture-specific FFmpeg ingest/output options (opaque H.264 remains the default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FfmpegSpawnOptions {
+    pub pixel_format: PixelFormat,
+    pub transparent: bool,
+    pub alpha_codec: AlphaCodec,
+}
+
+impl Default for FfmpegSpawnOptions {
+    fn default() -> Self {
+        Self {
+            pixel_format: PixelFormat::Bgra8,
+            transparent: false,
+            alpha_codec: AlphaCodec::Auto,
+        }
     }
 }
 
@@ -691,6 +805,7 @@ pub struct FfmpegPipeConfig<'a> {
 pub struct FfmpegPipe {
     width: u32,
     height: u32,
+    frame_bytes: usize,
     output_path: PathBuf,
     tmp_output_path: PathBuf,
     child: Child,
@@ -700,6 +815,13 @@ pub struct FfmpegPipe {
 
 impl FfmpegPipe {
     pub fn spawn(cfg: &FfmpegPipeConfig<'_>) -> RenderResult<Self> {
+        Self::spawn_with_options(cfg, &FfmpegSpawnOptions::default())
+    }
+
+    pub fn spawn_with_options(
+        cfg: &FfmpegPipeConfig<'_>,
+        options: &FfmpegSpawnOptions,
+    ) -> RenderResult<Self> {
         if cfg.fps == 0 {
             return Err(enc_err(
                 ErrorCode::InvalidArguments,
@@ -720,7 +842,58 @@ impl FfmpegPipe {
                 ));
             }
         }
-
+        if options.transparent
+            && cfg
+                .output_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+        {
+            return Err(enc_err(
+                ErrorCode::InvalidArguments,
+                "--transparent cannot target .mp4/H.264; alpha would be stripped.",
+                "Use .webm (vp9), .mov (prores4444), .mkv (ffv1), .png, or .rgba.",
+                false,
+                None,
+            ));
+        }
+        if options.transparent && cfg.audio_path.is_some() {
+            return Err(enc_err(
+                ErrorCode::InvalidArguments,
+                "--transparent does not support audio muxing in this release.",
+                "Render silent alpha video, or mux audio separately.",
+                false,
+                None,
+            ));
+        }
+        let transparent_plan = if options.transparent {
+            Some(build_transparent_encoder_plan(options.alpha_codec).ok_or_else(|| {
+                enc_err(
+                    ErrorCode::InvalidArguments,
+                    "Transparent output requires a resolved alpha codec (vp9, prores4444, ffv1, raw-rgba, or png).",
+                    "Use .webm, .mov, .mkv, .png, .rgba, or pass --alpha-codec explicitly.",
+                    false,
+                    None,
+                )
+            })?)
+        } else {
+            None
+        };
+        let frame_bytes = options
+            .pixel_format
+            .frame_bytes(cfg.width, cfg.height)
+            .ok_or_else(|| {
+                enc_err(
+                    ErrorCode::InvalidArguments,
+                    format!(
+                        "Invalid dimensions {}x{} for capture frame sizing.",
+                        cfg.width, cfg.height
+                    ),
+                    "Use positive even dimensions.",
+                    false,
+                    None,
+                )
+            })?;
         let tmp_output_path = temp_output_path_for(cfg.output_path);
         let video_size = format!("{}x{}", cfg.width, cfg.height);
         let fps_str = cfg.fps.to_string();
@@ -761,15 +934,26 @@ impl FfmpegPipe {
         cmd.args([
             "-f",
             "rawvideo",
-            "-pixel_format",
-            "bgra",
+            "-pix_fmt",
+            options.pixel_format.ffmpeg_name(),
             "-video_size",
             &video_size,
             "-framerate",
             &fps_str,
-            "-i",
-            "pipe:0",
         ]);
+        if options.pixel_format == PixelFormat::Nv12 {
+            cmd.args([
+                "-color_range",
+                "tv",
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+            ]);
+        }
+        cmd.args(["-i", "pipe:0"]);
 
         if let Some(audio) = cfg.audio_path {
             if let Some(dur) = cfg.duration_sec {
@@ -778,26 +962,61 @@ impl FfmpegPipe {
             cmd.arg("-i").arg(audio);
         }
 
-        cmd.args(["-vf", &plan.video_filter]);
-        cmd.args(&plan.encoder_args);
-
-        if let Some(pix_fmt) = plan.output_pix_fmt {
-            cmd.args(["-pix_fmt", pix_fmt]);
+        if let Some(tp) = &transparent_plan {
+            if let Some(filter) = &tp.video_filter {
+                cmd.args(["-vf", filter]);
+            }
+            cmd.args(&tp.encoder_args);
+            if let Some(pix_fmt) = tp.output_pix_fmt {
+                cmd.args(["-pix_fmt", pix_fmt]);
+            }
+            if let Some(format) = tp.output_format {
+                cmd.args(["-f", format]);
+            }
+            if tp.update_single_image {
+                cmd.args(["-update", "1"]);
+            }
+            if tp.color_tags {
+                cmd.args([
+                    "-color_range",
+                    "tv",
+                    "-colorspace",
+                    "bt709",
+                    "-color_primaries",
+                    "bt709",
+                    "-color_trc",
+                    "bt709",
+                ]);
+            }
+            if tp.movflags {
+                cmd.args([
+                    "-video_track_timescale",
+                    &timescale,
+                    "-movflags",
+                    "+faststart",
+                ]);
+            }
+        } else {
+            cmd.args(["-vf", &plan.video_filter]);
+            cmd.args(&plan.encoder_args);
+            if let Some(pix_fmt) = plan.output_pix_fmt {
+                cmd.args(["-pix_fmt", pix_fmt]);
+            }
+            cmd.args([
+                "-color_range",
+                "tv",
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-video_track_timescale",
+                &timescale,
+                "-movflags",
+                "+faststart",
+            ]);
         }
-        cmd.args([
-            "-color_range",
-            "tv",
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-video_track_timescale",
-            &timescale,
-            "-movflags",
-            "+faststart",
-        ]);
 
         if cfg.audio_path.is_some() {
             cmd.args([
@@ -842,6 +1061,7 @@ impl FfmpegPipe {
         Ok(Self {
             width: cfg.width,
             height: cfg.height,
+            frame_bytes,
             output_path: cfg.output_path.to_path_buf(),
             tmp_output_path,
             child,
@@ -937,7 +1157,7 @@ impl FrameSink for FfmpegPipe {
         width: u32,
         height: u32,
     ) -> RenderResult<()> {
-        let expected = (self.width as usize) * (self.height as usize) * 4;
+        let expected = self.frame_bytes;
         if width != self.width || height != self.height || data.len() != expected {
             return Err(enc_err(
                 ErrorCode::EncoderFailed,
@@ -1240,6 +1460,45 @@ mod tests {
         });
         assert_eq!(picked, Some(HwEncoder::Nvenc));
         assert_eq!(probed, vec![HwEncoder::Amf, HwEncoder::Nvenc]);
+    }
+
+    #[test]
+    fn transparent_encoder_plans_match_required_codec_matrix() {
+        let vp9 = build_transparent_encoder_plan(AlphaCodec::Vp9).unwrap();
+        let vp9_args = vp9.encoder_args.join(" ");
+        assert!(vp9_args.contains("libvpx-vp9"));
+        assert!(vp9_args.contains("-auto-alt-ref 0"));
+        assert!(vp9_args.contains("-row-mt 1"));
+        assert_eq!(vp9.output_pix_fmt, Some("yuva420p"));
+
+        let prores = build_transparent_encoder_plan(AlphaCodec::Prores4444).unwrap();
+        let prores_args = prores.encoder_args.join(" ");
+        assert!(prores_args.contains("prores_ks"));
+        assert!(prores_args.contains("-profile:v 4444"));
+        assert!(prores_args.contains("-alpha_bits 16"));
+        assert!(prores_args.contains("-vendor apl0"));
+        assert_eq!(prores.output_pix_fmt, Some("yuva444p10le"));
+
+        let ffv1 = build_transparent_encoder_plan(AlphaCodec::Ffv1).unwrap();
+        assert!(ffv1.encoder_args.join(" ").contains("-c:v ffv1 -level 3"));
+        assert_eq!(ffv1.output_pix_fmt, Some("bgra"));
+        assert!(build_transparent_encoder_plan(AlphaCodec::Auto).is_none());
+    }
+
+    #[test]
+    fn temp_output_path_preserves_non_mp4_container_extension() {
+        assert_eq!(
+            temp_output_path_for(Path::new("/tmp/showreel.webm")),
+            PathBuf::from("/tmp/.showreel.tmp.webm")
+        );
+        assert_eq!(
+            temp_output_path_for(Path::new("/tmp/showreel.mkv")),
+            PathBuf::from("/tmp/.showreel.tmp.mkv")
+        );
+        assert_eq!(
+            temp_output_path_for(Path::new("/tmp/showreel.mp4")),
+            PathBuf::from("/tmp/.showreel.mp4.tmp.mp4")
+        );
     }
 
     #[test]

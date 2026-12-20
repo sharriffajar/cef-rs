@@ -1,3 +1,4 @@
+use crate::capture::ActiveCaptureCaps;
 use crate::error::StructuredError;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -48,6 +49,8 @@ pub enum WorkerMessage {
     WorkerReady {
         tabs: usize,
         protocol_version: u32,
+        #[serde(default)]
+        caps: ActiveCaptureCaps,
     },
     TabReady {
         tab_id: usize,

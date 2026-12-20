@@ -1,4 +1,6 @@
-//! OS-specific worker primitives (shared memory + parent IPC channel).
+//! OS-specific worker primitives (shared memory + parent IPC channel + capture backends).
+
+pub mod capture;
 
 #[cfg(unix)]
 mod unix;

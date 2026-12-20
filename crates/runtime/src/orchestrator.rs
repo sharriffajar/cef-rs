@@ -4,11 +4,11 @@ use crate::platform::shm::ShmAttachment;
 use crate::shm_pool::{ShmPool, ShmRegion};
 use crate::worker_ipc::{parse_worker_message_line, spawn_worker, WorkerProcess, WorkerSpawnSpec};
 use cef_rs_core::{
-    ErrorCode, FrameDispatcher, PreviewJob, ProgressEvent, ProgressEventKind, RenderJob,
-    RenderResult, SecurityPolicy, StructuredError, WorkerCommand, WorkerMessage,
+    CaptureConfig, ErrorCode, FrameDispatcher, PreviewJob, ProgressEvent, ProgressEventKind,
+    RenderJob, RenderResult, SecurityPolicy, StructuredError, WorkerCommand, WorkerMessage,
     WORKER_PROTOCOL_VERSION,
 };
-use cef_rs_encoder::{FfmpegPipe, FfmpegPipeConfig};
+use cef_rs_encoder::{FfmpegPipe, FfmpegPipeConfig, FfmpegSpawnOptions};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::BufRead;
@@ -140,9 +140,32 @@ fn append_security_flags(args: &mut Vec<String>, policy: &SecurityPolicy) {
     }
 }
 
+fn append_capture_flags(args: &mut Vec<String>, capture: &CaptureConfig) {
+    push_opt(args, "--capture-mode", capture.capture_mode.as_str());
+    push_opt(
+        args,
+        "--begin-frame-mode",
+        capture.begin_frame_mode.as_str(),
+    );
+    if capture.transparent {
+        args.push("--transparent".to_string());
+    }
+    push_opt(args, "--alpha-codec", capture.alpha_codec.as_str());
+    push_opt(args, "--alpha-mode", capture.alpha_mode.as_str());
+}
+
 pub fn run_preview_job(
     ctx: &RuntimeContext,
     job: &PreviewJob,
+    cancel: Arc<CancellationHandle>,
+) -> RenderResult<PreviewResult> {
+    run_preview_job_with_capture(ctx, job, CaptureConfig::default(), cancel)
+}
+
+pub fn run_preview_job_with_capture(
+    ctx: &RuntimeContext,
+    job: &PreviewJob,
+    capture: CaptureConfig,
     cancel: Arc<CancellationHandle>,
 ) -> RenderResult<PreviewResult> {
     ensure_child_subreaper();
@@ -175,6 +198,7 @@ pub fn run_preview_job(
         push_opt(&mut args, "--total-frames", total);
     }
     append_security_flags(&mut args, &ctx.policy);
+    append_capture_flags(&mut args, &capture);
 
     let started = Instant::now();
     let mut worker = spawn_worker(&WorkerSpawnSpec {
@@ -452,6 +476,16 @@ pub fn run_render_job(
     cancel: Arc<CancellationHandle>,
     on_progress: Option<ProgressCallback>,
 ) -> RenderResult<RenderSummary> {
+    run_render_job_with_capture(ctx, job, CaptureConfig::default(), cancel, on_progress)
+}
+
+pub fn run_render_job_with_capture(
+    ctx: &RuntimeContext,
+    job: &RenderJob,
+    capture: CaptureConfig,
+    cancel: Arc<CancellationHandle>,
+    on_progress: Option<ProgressCallback>,
+) -> RenderResult<RenderSummary> {
     ensure_child_subreaper();
     let resolved_output = job.validate(&ctx.policy)?;
     let (worker_binary, cef_dir) = resolve_worker_and_cef(ctx)?;
@@ -459,22 +493,33 @@ pub fn run_render_job(
     let tabs = job.workers.max(1).min(job.total_frames as usize);
     let mut dispatcher = FrameDispatcher::new(job.total_frames, tabs);
     let slot_count = dispatcher.window_size + 2;
-    let mut shm_pool = ShmPool::new(slot_count, job.width, job.height)?;
+    // PR 1 negotiates Bgra8 from the CPU OnPaint capture plan; PR 2-4 can switch this to Nv12
+    // once a GPU capture backend advertises an NV12 capability capsule.
+    let expected_pix_fmt = capture.expected_pixel_format();
+    let mut shm_pool =
+        ShmPool::new_for_pixel_format(slot_count, job.width, job.height, expected_pix_fmt)?;
 
     let duration_sec = job
         .audio_path
         .as_ref()
         .map(|_| job.total_frames as f64 / job.fps as f64);
-    let ffmpeg = FfmpegPipe::spawn(&FfmpegPipeConfig {
-        width: job.width,
-        height: job.height,
-        fps: job.fps,
-        encoding: &job.encoding,
-        output_path: &resolved_output,
-        audio_path: job.audio_path.as_deref(),
-        duration_sec,
-        prefer_nvenc: job.backend.is_gpu(),
-    })?;
+    let ffmpeg = FfmpegPipe::spawn_with_options(
+        &FfmpegPipeConfig {
+            width: job.width,
+            height: job.height,
+            fps: job.fps,
+            encoding: &job.encoding,
+            output_path: &resolved_output,
+            audio_path: job.audio_path.as_deref(),
+            duration_sec,
+            prefer_nvenc: job.backend.is_gpu(),
+        },
+        &FfmpegSpawnOptions {
+            pixel_format: expected_pix_fmt,
+            transparent: capture.transparent,
+            alpha_codec: capture.alpha_codec,
+        },
+    )?;
     cancel.set_ffmpeg_pid(Some(ffmpeg.child_id()));
 
     let mut args = Vec::with_capacity(26);
@@ -489,6 +534,7 @@ pub fn run_render_job(
     push_opt(&mut args, "--bridge-mode", "required");
     push_opt(&mut args, "--frame-timeout-ms", job.frame_timeout_ms);
     append_security_flags(&mut args, &ctx.policy);
+    append_capture_flags(&mut args, &capture);
 
     let (shm_fd, shm_name) = match shm_pool.worker_attachment() {
         ShmAttachment::Fd(fd) => (Some(fd), None),
@@ -540,13 +586,35 @@ pub fn run_render_job(
         match event_rx.recv_timeout(Duration::from_millis(50)) {
             Ok(OrchEvent::WorkerMsg(msg)) => match msg {
                 WorkerMessage::WorkerReady {
-                    protocol_version, ..
+                    protocol_version,
+                    caps,
+                    ..
                 } => {
                     if protocol_version != WORKER_PROTOCOL_VERSION {
                         fatal_error = Some(protocol_violation(format!(
                             "Worker protocol version mismatch: worker speaks v{protocol_version}, orchestrator requires v{WORKER_PROTOCOL_VERSION}."
                         )));
                         break;
+                    }
+                    if caps.frame_bytes != 0 && caps.frame_bytes != shm_pool.slot_bytes() {
+                        fatal_error = Some(protocol_violation(format!(
+                            "Worker negotiated capture frame_bytes={} ({:?}, backend {}), but parent SHM slot size is {} bytes.",
+                            caps.frame_bytes, caps.pix_fmt, caps.backend, shm_pool.slot_bytes()
+                        )));
+                        break;
+                    }
+                    if caps.pix_fmt != expected_pix_fmt {
+                        fatal_error = Some(protocol_violation(format!(
+                            "Worker negotiated capture pixel format {:?}, but parent expects {:?}.",
+                            caps.pix_fmt, expected_pix_fmt
+                        )));
+                        break;
+                    }
+                    if let Some(reason) = &caps.fallback_reason {
+                        eprintln!(
+                            "[cef-rs] capture backend '{}' ({:?}, {} bytes/frame): {}",
+                            caps.backend, caps.pix_fmt, caps.frame_bytes, reason
+                        );
                     }
                 }
                 WorkerMessage::TabReady { tab_id } => {

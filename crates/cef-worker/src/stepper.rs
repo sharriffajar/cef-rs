@@ -1,6 +1,11 @@
 use crate::flags::{BridgeMode, WorkerMode};
+use crate::platform::capture::{
+    cpu_fallback::CpuOnPaintBackend, unpremultiply_bgra_to_bgra, AcceleratedCaptureBackend,
+};
 use crate::shm::WorkerShm;
-use cef_rs_core::{ErrorCode, FrameSink, JsConsoleBuffer, StructuredError, WorkerMessage};
+use cef_rs_core::{
+    AlphaMode, CaptureConfig, ErrorCode, FrameSink, JsConsoleBuffer, StructuredError, WorkerMessage,
+};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
@@ -30,6 +35,7 @@ pub fn frame_sentinel_token(frame: u32) -> u32 {
 }
 
 /// Decodes the 24-bit sentinel token from one BGRA pixel (B, G, R, A byte order).
+#[allow(dead_code)]
 pub fn sentinel_token_from_bgra(pixel: &[u8]) -> Option<u32> {
     if pixel.len() < 4 {
         return None;
@@ -338,6 +344,8 @@ pub struct FrameStepper {
     pub progress: Arc<Mutex<ProgressWriter>>,
     pub shm: Option<Arc<WorkerShm>>,
     pub encoder: Option<BackgroundEncoder>,
+    pub capture_config: CaptureConfig,
+    pub capture_backend: Box<dyn AcceleratedCaptureBackend>,
 }
 
 impl FrameStepper {
@@ -387,7 +395,13 @@ impl FrameStepper {
             progress,
             shm,
             encoder,
+            capture_config: CaptureConfig::default(),
+            capture_backend: Box::new(CpuOnPaintBackend::new()),
         }
+    }
+
+    pub fn set_capture_config(&mut self, capture_config: CaptureConfig) {
+        self.capture_config = capture_config;
     }
 
     pub fn is_terminal(&self) -> bool {
@@ -653,8 +667,10 @@ impl FrameStepper {
             // The 1x1 sentinel pixel at (0, height) must carry this frame's token. A stale OnPaint
             // from an earlier BeginFrame/retry carries the previous token and is dropped without
             // touching state, SHM, or the preview encoder.
-            let got_token =
-                sentinel_token_from_bgra(&buffer[logical_len..logical_len + 4]).unwrap_or(0);
+            let got_token = self
+                .capture_backend
+                .read_sentinel(buffer, self.width, self.height)
+                .unwrap_or(0);
             let expected_token = frame_sentinel_token(frame);
             if got_token != expected_token {
                 self.stale_paint_drops += 1;
@@ -675,14 +691,34 @@ impl FrameStepper {
         } else {
             &buffer[..logical_len]
         };
+        let needs_unpremultiply = self.capture_config.transparent
+            && self.capture_config.alpha_mode == AlphaMode::Straight;
+        let straight_scratch = if needs_unpremultiply {
+            let mut dst = vec![0u8; logical_len];
+            unpremultiply_bgra_to_bgra(frame_data, &mut dst);
+            Some(dst)
+        } else {
+            None
+        };
+        let frame_data = straight_scratch.as_deref().unwrap_or(frame_data);
 
         match self.mode {
             WorkerMode::Render => {
+                let raw_logical = &buffer[..logical_len];
+                if let Err(err) = self.capture_backend.submit_paint(raw_logical) {
+                    return self.fail(err.with_failed_frame(Some(frame)));
+                }
                 if let Some(shm) = &self.shm {
-                    if let Err(err) = shm.write_slot(slot_id, frame_data) {
+                    if let Err(err) = self.capture_backend.copy_verified_to_shm(
+                        raw_logical,
+                        shm,
+                        slot_id,
+                        &self.capture_config,
+                    ) {
                         return self.fail(err.with_failed_frame(Some(frame)));
                     }
                 }
+                self.capture_backend.release_slot(slot_id);
                 self.frame_counter += 1;
                 self.transition(StepperState::Idle);
                 self.emit(&WorkerMessage::FrameReady {
@@ -693,6 +729,9 @@ impl FrameStepper {
                 StepperAction::None
             }
             WorkerMode::Preview => {
+                if let Err(err) = self.capture_backend.submit_paint(frame_data) {
+                    return self.fail(err.with_failed_frame(Some(frame)));
+                }
                 let path = self
                     .preview_paths
                     .get(self.frame_counter)
