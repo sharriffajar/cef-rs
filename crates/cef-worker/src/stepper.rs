@@ -2,9 +2,7 @@ use crate::flags::{BridgeMode, WorkerMode};
 use crate::shm::WorkerShm;
 use cef_rs_core::{ErrorCode, FrameSink, JsConsoleBuffer, StructuredError, WorkerMessage};
 use std::collections::VecDeque;
-use std::fs::File;
 use std::io::Write;
-use std::os::fd::FromRawFd;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -101,25 +99,25 @@ impl PumpSignal {
 }
 
 pub struct ProgressWriter {
-    file: Option<File>,
+    writer: Option<Box<dyn Write + Send>>,
     line_buf: Vec<u8>,
 }
 
 impl ProgressWriter {
-    pub fn from_raw_fd(fd: Option<i32>) -> Self {
+    pub fn from_writer(writer: Option<Box<dyn Write + Send>>) -> Self {
         Self {
-            file: fd.map(|raw| unsafe { File::from_raw_fd(raw) }),
+            writer,
             line_buf: Vec::with_capacity(256),
         }
     }
 
     pub fn send(&mut self, msg: &WorkerMessage) {
-        if let Some(file) = &mut self.file {
+        if let Some(writer) = &mut self.writer {
             self.line_buf.clear();
             if serde_json::to_writer(&mut self.line_buf, msg).is_ok() {
                 self.line_buf.push(b'\n');
-                let _ = file.write_all(&self.line_buf);
-                let _ = file.flush();
+                let _ = writer.write_all(&self.line_buf);
+                let _ = writer.flush();
             }
         }
     }
@@ -896,7 +894,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             PumpSignal::new(),
-            Arc::new(Mutex::new(ProgressWriter::from_raw_fd(None))),
+            Arc::new(Mutex::new(ProgressWriter::from_writer(None))),
             None,
             None,
         )

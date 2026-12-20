@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 //! Implicit invariant tests for `cef-rs-runtime` (audit I-03, I-05, I-10..I-12, I-15, I-23..I-28).
 //!
 //! Contains passing property/behavior tests and `#[ignore]` deterministic reproducers for
@@ -361,6 +362,7 @@ fn i26_worker_terminate_escalates_sigterm_to_sigkill() {
         extra_env: Vec::new(),
         enable_cmd_pipe: false,
         shm_fd: None,
+        shm_name: None,
         slot_count: None,
     };
     let mut proc = spawn_worker(&spec).unwrap();

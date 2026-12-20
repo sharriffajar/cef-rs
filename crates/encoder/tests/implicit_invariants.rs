@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 //! Implicit invariant tests for `cef-rs-encoder` (audit I-29..I-32).
 //!
 //! Passing tests assert temp-path geometry, failure cleanup, audio mux argument construction,

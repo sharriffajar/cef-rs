@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 use cef_rs_core::error::{MAX_JS_CONSOLE_BYTES, MAX_JS_CONSOLE_ENTRIES};
 use cef_rs_core::{
     expand_preview_paths, EncodingConfig, ErrorCode, FrameDispatcher, JsConsoleBuffer, PreviewJob,

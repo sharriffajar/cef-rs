@@ -1,7 +1,7 @@
+use crate::platform;
 use cef_rs_core::{ErrorCode, StructuredError};
 use cef_rs_encoder::detected_hw_encoder_name;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -28,23 +28,6 @@ pub struct DoctorReport {
     pub recommended_backend: String,
 }
 
-pub fn prepend_ld_library_path(cef_dir: &Path) -> String {
-    let mut ld = cef_dir.to_string_lossy().into_owned();
-    if let Ok(existing) = std::env::var("LD_LIBRARY_PATH") {
-        if !existing.is_empty() {
-            ld.push(':');
-            ld.push_str(&existing);
-        }
-    }
-    ld
-}
-
-pub fn count_nvidia_gpus() -> usize {
-    (0..16)
-        .take_while(|i| Path::new(&format!("/dev/nvidia{i}")).exists())
-        .count()
-}
-
 pub fn resolve_cef_dir(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = explicit {
         return Some(dir.to_path_buf());
@@ -54,21 +37,22 @@ pub fn resolve_cef_dir(explicit: Option<&Path>) -> Option<PathBuf> {
             return Some(PathBuf::from(env_path));
         }
     }
-    let default_local = PathBuf::from(".cef/linux64");
+    let default_local = platform::cef_env::default_cef_dir();
     default_local.is_dir().then_some(default_local)
 }
 
 pub fn locate_worker_binary() -> Option<PathBuf> {
+    let binary = platform::cef_env::worker_binary_name();
     if let Some(candidate) = std::env::current_exe()
         .ok()
-        .and_then(|e| e.parent().map(|d| d.join("cef-rs-worker")))
+        .and_then(|e| e.parent().map(|d| d.join(&binary)))
         .filter(|p| p.is_file())
     {
         return Some(candidate);
     }
     std::env::var_os("PATH").and_then(|path_var| {
         std::env::split_paths(&path_var)
-            .map(|dir| dir.join("cef-rs-worker"))
+            .map(|dir| dir.join(&binary))
             .find(|p| p.is_file())
     })
 }
@@ -88,7 +72,7 @@ pub fn run_doctor(explicit_cef_dir: Option<&Path>) -> (DoctorReport, Option<Stru
     ) = thread::scope(|scope| {
         let ffmpeg = scope.spawn(probe_ffmpeg);
         let cef = scope.spawn(|| probe_cef(cef_worker_path.as_deref(), cef_dir.as_deref()));
-        let gpu = scope.spawn(detect_gpu_environment);
+        let gpu = scope.spawn(platform::cef_env::gpu_environment);
         let hw = scope.spawn(|| detected_hw_encoder_name().map(str::to_string));
         (
             ffmpeg.join().unwrap_or((None, false, false)),
@@ -142,12 +126,12 @@ pub fn run_doctor(explicit_cef_dir: Option<&Path>) -> (DoctorReport, Option<Stru
     }
     let libcef_present = cef_dir
         .as_ref()
-        .is_some_and(|d| d.join("libcef.so").is_file());
+        .is_some_and(|d| platform::cef_env::cef_library_present(d));
     if cef_worker_path.is_none() || !libcef_present || cef_version.is_none() {
         return (report, Some(StructuredError::new(
             ErrorCode::CefNotFound,
             "CEF binaries or cef-rs-worker binary could not be verified.",
-            "Run `./scripts/download-cef.sh .cef/linux64`, export CEF_PATH, build `cargo build -p cef-rs-worker`, and pass `--cef-dir`.",
+            "Run the platform CEF download script, export CEF_PATH, build `cargo build -p cef-rs-worker`, and pass `--cef-dir`.",
             false,
         )));
     }
@@ -193,131 +177,27 @@ fn probe_ffmpeg() -> (Option<String>, bool, bool) {
     )
 }
 
-/// Probes worker/CEF readiness. A successful `--mode probe` already proves the dynamic loader
-/// resolved `libcef.so` and its transitive dependencies, so `ldd` is only needed on failure.
+/// Probes worker/CEF readiness. A successful `--mode probe` proves the platform CEF loader
+/// resolved the runtime; platform-specific dependency checks only run on failure.
 fn probe_cef(worker: Option<&Path>, cef_dir: Option<&Path>) -> (Vec<String>, Option<String>) {
     let (Some(worker), Some(dir)) = (worker, cef_dir) else {
         return (Vec::new(), None);
     };
-    let libcef = dir.join("libcef.so");
-    let libcef_present = libcef.is_file();
+    let libcef_present = platform::cef_env::cef_library_present(dir);
     if libcef_present {
         if let Some(version) = probe_worker_cef_version(worker, dir) {
             return (Vec::new(), Some(version));
         }
     }
-    let mut missing_set = BTreeSet::new();
-    if libcef_present {
-        let (worker_missing, libcef_missing) = thread::scope(|scope| {
-            let worker = scope.spawn(|| probe_ldd(worker, dir));
-            let libcef = scope.spawn(|| probe_ldd(&libcef, dir));
-            (
-                worker.join().unwrap_or_default(),
-                libcef.join().unwrap_or_default(),
-            )
-        });
-        missing_set.extend(worker_missing);
-        missing_set.extend(libcef_missing);
-    } else {
-        missing_set.extend(probe_ldd(worker, dir));
-    }
-    (missing_set.into_iter().collect(), None)
-}
-
-fn gpu_device_file_name(path: &str) -> &str {
-    Path::new(path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("")
-}
-
-/// Classifies detected GPU nodes into available CEF backends and a recommended backend.
-/// WSL2 `/dev/dxg` exposes D3D12 paravirtualization and is therefore recommended with Vulkan
-/// (Mesa Dozen/dzn) rather than EGL.
-fn classify_gpu_devices(devices: &[String]) -> (Vec<String>, String) {
-    let has_dri_render = devices
-        .iter()
-        .any(|path| gpu_device_file_name(path).starts_with("renderD"));
-    let has_nvidia = devices
-        .iter()
-        .any(|path| gpu_device_file_name(path).starts_with("nvidia"));
-    let has_dxg = devices
-        .iter()
-        .any(|path| gpu_device_file_name(path) == "dxg");
-    let has_gpu = has_dri_render || has_nvidia || has_dxg;
-
-    let mut backends = vec!["cpu-swiftshader".to_string()];
-    if has_gpu {
-        backends.push("gpu-vulkan".to_string());
-    }
-    if has_dri_render || has_nvidia {
-        backends.push("gpu-egl".to_string());
-    }
-    let recommended = if has_gpu {
-        "gpu-vulkan".to_string()
-    } else {
-        "cpu-swiftshader".to_string()
-    };
-    (backends, recommended)
-}
-
-/// Scans `<dev_root>` for GPU device nodes; separated from `/dev` for deterministic unit tests.
-fn detect_gpu_devices_from(dev_root: &Path) -> Vec<String> {
-    let mut devices = BTreeSet::new();
-    for idx in 0..16 {
-        let path = dev_root.join(format!("nvidia{idx}"));
-        if path.exists() {
-            devices.insert(path.to_string_lossy().into_owned());
-        }
-    }
-    let nvidiactl = dev_root.join("nvidiactl");
-    if nvidiactl.exists() {
-        devices.insert(nvidiactl.to_string_lossy().into_owned());
-    }
-    let dri_dir = dev_root.join("dri");
-    if let Ok(entries) = std::fs::read_dir(&dri_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with("renderD") {
-                devices.insert(entry.path().to_string_lossy().into_owned());
-            }
-        }
-    }
-    let dxg = dev_root.join("dxg");
-    if dxg.exists() {
-        devices.insert(dxg.to_string_lossy().into_owned());
-    }
-    devices.into_iter().collect()
-}
-
-fn detect_gpu_environment() -> (Vec<String>, Vec<String>, String) {
-    let devices = detect_gpu_devices_from(Path::new("/dev"));
-    let (backends, recommended) = classify_gpu_devices(&devices);
-    (devices, backends, recommended)
-}
-
-fn probe_ldd(target: &Path, cef_dir: &Path) -> Vec<String> {
-    let Ok(output) = Command::new("ldd")
-        .arg(target)
-        .env("LD_LIBRARY_PATH", prepend_ld_library_path(cef_dir))
-        .output()
-    else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|l| l.contains("=> not found"))
-        .filter_map(|l| l.split("=>").next().map(|lib| lib.trim().to_string()))
-        .collect()
+    let missing = platform::cef_env::missing_shared_libs(worker, dir);
+    (missing, None)
 }
 
 fn probe_worker_cef_version(worker: &Path, cef_dir: &Path) -> Option<String> {
-    let output = Command::new(worker)
-        .args(["--mode", "probe", "--cef-dir"])
-        .arg(cef_dir)
-        .env("LD_LIBRARY_PATH", prepend_ld_library_path(cef_dir))
-        .output()
-        .ok()?;
+    let mut cmd = Command::new(worker);
+    cmd.args(["--mode", "probe", "--cef-dir"]).arg(cef_dir);
+    platform::cef_env::configure_cef_env(&mut cmd, cef_dir);
+    let output = cmd.output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -329,6 +209,7 @@ fn probe_worker_cef_version(worker: &Path, cef_dir: &Path) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn gpu_node_detection_and_backend_recommendation_cover_linux_and_wsl2() {
         let root = tempfile::tempdir().unwrap();
@@ -336,28 +217,35 @@ mod tests {
         for name in ["nvidia0", "dri/renderD128", "dri/renderD129", "dxg"] {
             std::fs::write(root.path().join(name), b"").unwrap();
         }
-        let devices = detect_gpu_devices_from(root.path());
+        let devices = platform::cef_env::detect_gpu_devices_from(root.path());
         let names: Vec<String> = devices
             .iter()
-            .map(|p| gpu_device_file_name(p).to_string())
+            .map(|p| {
+                Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string()
+            })
             .collect();
         assert_eq!(
             names,
             vec!["renderD128", "renderD129", "dxg", "nvidia0"],
             "devices={devices:?}"
         );
-        let (backends, recommended) = classify_gpu_devices(&devices);
+        let (backends, recommended) = platform::cef_env::classify_gpu_devices(&devices);
         assert_eq!(backends, vec!["cpu-swiftshader", "gpu-vulkan", "gpu-egl"]);
         assert_eq!(recommended, "gpu-vulkan");
 
         // WSL2 paravirtualized GPU only exposes /dev/dxg: recommend Vulkan, no EGL claim.
-        let (wsl_backends, wsl_recommended) = classify_gpu_devices(&["/dev/dxg".to_string()]);
+        let (wsl_backends, wsl_recommended) =
+            platform::cef_env::classify_gpu_devices(&["/dev/dxg".to_string()]);
         assert_eq!(wsl_backends, vec!["cpu-swiftshader", "gpu-vulkan"]);
         assert_eq!(wsl_recommended, "gpu-vulkan");
 
         // AMD/Intel iGPU native Linux via DRM render node.
         let (igpu_backends, igpu_recommended) =
-            classify_gpu_devices(&["/dev/dri/renderD128".to_string()]);
+            platform::cef_env::classify_gpu_devices(&["/dev/dri/renderD128".to_string()]);
         assert_eq!(
             igpu_backends,
             vec!["cpu-swiftshader", "gpu-vulkan", "gpu-egl"]
@@ -365,7 +253,7 @@ mod tests {
         assert_eq!(igpu_recommended, "gpu-vulkan");
 
         // No GPU: CPU SwiftShader only.
-        let (cpu_backends, cpu_recommended) = classify_gpu_devices(&[]);
+        let (cpu_backends, cpu_recommended) = platform::cef_env::classify_gpu_devices(&[]);
         assert_eq!(cpu_backends, vec!["cpu-swiftshader"]);
         assert_eq!(cpu_recommended, "cpu-swiftshader");
     }

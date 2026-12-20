@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 use cef_rs_core::{ErrorCode, PreviewJob, RenderBackend, SecurityPolicy};
 use cef_rs_mcp::JobManager;
 use cef_rs_runtime::RuntimeContext;

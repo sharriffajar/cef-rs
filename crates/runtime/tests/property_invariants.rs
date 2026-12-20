@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 use cef_rs_core::ErrorCode;
 use cef_rs_runtime::shm_pool::{checked_pool_layout, ShmPool};
 use cef_rs_runtime::worker_ipc::{

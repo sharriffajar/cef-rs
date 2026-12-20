@@ -12,14 +12,14 @@ Deterministic, AI-first headless video renderer for Three.js, WebGL2, and Remoti
 
 - **`cef-rs-renderer`** (`crates/cli`, `crates/mcp`, `crates/runtime`, `crates/encoder`, `crates/core`): Pure-Rust CLI, `doctor`, bounded round-robin `FrameDispatcher`, `memfd` shared-memory ring buffer manager, and `stdio` Model Context Protocol (MCP) server (**zero `libcef` or `libav*` linkage**).
 - **`cef-rs-worker`** (`crates/cef-worker`): Single shared multi-tab CEF OSR process (`--tabs N`) executing `cef::execute_process` on entry, deterministic host-driven frame stepping (`external_begin_frame_enabled = 1`), and zero-disk `OnPaint` BGRA writes directly into parent-owned `memfd` slots.
-- **External `ffmpeg`**: Single central external subprocess receiving in-order BGRA frames over `stdin`, encoding with an active-probed hardware H.264 encoder when available (`h264_nvenc`, `h264_vaapi`, `h264_amf`, `h264_qsv`, `h264_videotoolbox`) and falling back safely to `libx264`, plus optional AAC audio mux in one pass (no disk chunking or concat).
+- **External `ffmpeg`**: Single central external subprocess receiving in-order BGRA frames over `stdin`. It encodes with an active-probed hardware H.264 encoder when available (`h264_nvenc`, `h264_vaapi`, `h264_amf`, `h264_qsv`, `h264_videotoolbox`), falls back safely to `libx264`, and optionally muxes AAC audio in one pass (no disk chunking or concat).
 
 ## Scope
 
-- **Phase 1 (Default — CPU-Only via ANGLE SwiftShader):** Linux `x86_64` headless (`Ubuntu 24.04 LTS`, zero X11/Xvfb required). Supports vanilla Three.js / WebGL2 scenes via `window.__RENDER_BRIDGE__` and Remotion compositions via `js-bridge/remotion-adapter.js` (`delayRender`/`continueRender` handle draining).
-- **Phase 2 (GPU-Ready Architecture):** Hardware WebGL backends (`gpu-vulkan`, `gpu-egl`, `gpu-d3d11`, `gpu-metal`) with multi-vendor hardware H.264 auto-probe (`h264_nvenc`, `h264_vaapi`, `h264_amf`, `h264_qsv`, `h264_videotoolbox`) and safe `libx264` fallback in `ffmpeg_pipe`.
+- **CPU default (ANGLE SwiftShader):** Linux `x86_64` headless (`Ubuntu 24.04 LTS`, zero X11/Xvfb required). Supports vanilla Three.js / WebGL2 scenes via `window.__RENDER_BRIDGE__` and Remotion compositions via `js-bridge/remotion-adapter.js` (`delayRender`/`continueRender` handle draining).
+- **GPU-ready architecture:** Hardware WebGL backends (`gpu-vulkan`, `gpu-egl`, `gpu-d3d11`, `gpu-metal`) with multi-vendor hardware H.264 auto-probe and safe `libx264` fallback in `ffmpeg_pipe`.
 
-## Quick Start (Download from GitHub Releases)
+## Quick Start (Prebuilt Release)
 
 ```bash
 # 1. Install runtime libraries + system FFmpeg (Ubuntu 24.04 LTS)
@@ -42,16 +42,16 @@ export CEF_PATH="$(pwd)/.cef/linux64"
 ./cef-rs-renderer doctor --cef-dir "$CEF_PATH" --json
 ```
 
-*(On Ubuntu 22.04 LTS, replace `libasound2t64` with `libasound2`.)*
+On Ubuntu 22.04 LTS, replace `libasound2t64` with `libasound2`.
 
 ## Build from Source
 
 ```bash
-# 1. Test & build pure-Rust orchestrator
+# 1. Test and build the pure-Rust orchestrator
 cargo test --release
 cargo build --release
 
-# 2. Download CEF & build cef-rs-worker
+# 2. Download CEF and build cef-rs-worker
 chmod +x scripts/download-cef.sh
 ./scripts/download-cef.sh .cef/linux64
 export CEF_PATH="$(pwd)/.cef/linux64"
@@ -62,16 +62,71 @@ cargo test --release -p cef-rs-worker
 ./target/release/cef-rs-renderer doctor --cef-dir "$CEF_PATH" --json
 ```
 
+## Cross-Platform Support & Setup
+
+`v0.2.0` supports four release targets through one platform abstraction layer (`platform::shm`, `platform::ipc`, `platform::process`, `platform::cef_env`):
+
+| Target | CI runner | Release archive | CEF download | CEF runtime & render backends |
+|---|---|---|---|---|
+| Linux x86_64 (`x86_64-unknown-linux-gnu`) | `ubuntu-latest` | `cef-rs-linux-x86_64.tar.gz` | `./scripts/download-cef.sh .cef/linux64` | `libcef.so`; `cpu-swiftshader`, `gpu-vulkan`, `gpu-egl` |
+| Linux ARM64 (`aarch64-unknown-linux-gnu`) | `ubuntu-24.04-arm` | `cef-rs-linux-arm64.tar.gz` | `./scripts/download-cef.sh .cef/linuxarm64` | `libcef.so`; `cpu-swiftshader`, `gpu-vulkan`, `gpu-egl` |
+| Windows x86_64 (`x86_64-pc-windows-msvc`) | `windows-latest` | `cef-rs-windows-x86_64.zip` | `pwsh ./scripts/download-cef.ps1 -TargetDir .cef/windows64` | `libcef.dll`; `gpu-d3d11` (ANGLE D3D11), `gpu-vulkan`, `cpu-swiftshader` |
+| macOS Apple Silicon (`aarch64-apple-darwin`) | `macos-latest` | `cef-rs-macos-arm64.tar.gz` | `./scripts/download-cef.sh .cef/macosarm64` | `Chromium Embedded Framework.framework`; `gpu-metal` (ANGLE Metal), `cpu-swiftshader` |
+
+- `scripts/download-cef.sh` auto-detects Linux x86_64, Linux ARM64, and macOS arm64, downloads the pinned Spotify CEF build, and flattens `Release/` + `Resources/` into the target directory. On Windows, `scripts/download-cef.ps1` downloads the pinned `windows64` build, flattens it into `cef-runtime/` (or `-TargetDir`), and prints the exact `CEF_PATH` / `PATH` setup.
+- Run `scripts/download-cef.ps1` from PowerShell, then set `$env:CEF_PATH = "<path>\cef-runtime"`, prepend it to `$env:Path`, and run `cargo build --release -p cef-rs-worker`. The Windows release zip contains `cef-rs-renderer.exe`, `cef-rs-worker.exe`, `js-bridge/`, `scripts/download-cef.ps1`, `assets/icon.svg`, `README.md`, and `LICENSE`.
+- Platform wiring: Linux keeps `memfd_create` + `--shm-fd` and `PR_SET_CHILD_SUBREAPER` / `PR_SET_PDEATHSIG=SIGKILL`; macOS uses POSIX `shm_open` + `--shm-name`, process groups, and clean IPC-EOF worker exit; Windows uses Win32 file mappings (`Local\cefrs_<pid>_<id>` + `--shm-name`), loopback TCP worker IPC with a per-worker hex handshake token (`--ipc-addr` + `--ipc-token`), and Win32 Job Objects with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` to tear down the worker and Chromium child tree.
+- Worker resolution uses `std::env::consts::EXE_SUFFIX` (`cef-rs-worker.exe` on Windows, `cef-rs-worker` on Unix). Hardware H.264 probes remain 256x256 active encodes: `h264_nvenc`/`h264_vaapi`/`h264_qsv` on Linux, `h264_amf`/`h264_nvenc`/`h264_qsv` on Windows, and `h264_videotoolbox` on macOS.
+- Android/Termux is intentionally out of scope for `cef-rs`; `rustren` handles Android/Termux natively.
+
+## Usage Examples
+
+```bash
+# Deterministic PNG preview (offline WebGL2 cube)
+./cef-rs-renderer render-frame \
+  --allow-file-root "$PWD/js-bridge" \
+  --url "file://$PWD/js-bridge/test-scene.html" \
+  --frame 0 --frame 15 --frame 30 \
+  --width 640 --height 360 --fps 30 \
+  --output /tmp/preview.png \
+  --cef-dir "$CEF_PATH" \
+  --overwrite --json
+
+# Multi-tab 1080p MP4 render
+./cef-rs-renderer render \
+  --allow-file-root "$PWD/js-bridge" \
+  --url "file://$PWD/js-bridge/test-scene.html" \
+  --width 1920 --height 1080 --fps 30 --total-frames 120 \
+  --workers 4 --output /tmp/output.mp4 \
+  --cef-dir "$CEF_PATH" \
+  --progress-format json --overwrite --json
+
+# Run the MCP server (stdio)
+./cef-rs-renderer mcp \
+  --allow-file-root "$PWD/js-bridge" \
+  --allowed-dir /tmp \
+  --cef-dir "$CEF_PATH" \
+  --max-concurrent-jobs 1
+```
+
+Exposed MCP tools: `doctor`, `render_frame`, `start_render_job`, `get_render_status`, `cancel_render_job`, `list_render_jobs`.
+
 ## GPU Backends & WSL2 (AMD / Intel / NVIDIA)
 
-`cef-rs-renderer --backend gpu-vulkan` (preferred) or `--backend gpu-egl` enables hardware WebGL/ANGLE rendering. When a GPU backend is selected (or `CEF_RS_HW_ENCODER` explicitly names an encoder), the encoder runs a one-frame active `lavfi -> -f null -` probe once per process and silently falls back to `libx264` if no driver/encoder works.
+`cef-rs-renderer --backend gpu-vulkan` is the recommended default for GPU hosts; `--backend gpu-egl` is a supported alternative (and was fastest on the T4 `test-scene` benchmark below). When a GPU backend is selected, or `CEF_RS_HW_ENCODER` explicitly names an encoder, the encoder runs a one-frame `lavfi -> -f null -` active probe once per process and silently falls back to `libx264` if no driver or encoder works.
 
-Encoder priority by OS:
+**Encoder priority by OS:**
+
 - **Linux:** `h264_nvenc` → `h264_vaapi` (AMD/Intel via `/dev/dri/renderD128`, with `-vaapi_device` and `format=nv12,hwupload`) → `h264_qsv` → `libx264`
 - **Windows:** `h264_nvenc` → `h264_amf` → `h264_qsv` → `libx264`
 - **macOS:** `h264_videotoolbox` → `libx264`
 
-Override for benchmarks/debugging: `CEF_RS_HW_ENCODER=auto|off|nvenc|vaapi|amf|qsv|videotoolbox` (aliases such as `h264_nvenc` are accepted; unknown values behave like `auto`). `CEF_RS_VAAPI_DEVICE` can select a specific DRM render node. `doctor --json` reports `detected_hw_encoder`, `gpu_devices`, `recommended_backend`, and legacy `has_nvenc`. On Linux with no GPU device nodes (`/dev/nvidia*`, `/dev/dri/renderD*`, `/dev/dxg`), the active probe is skipped immediately so `doctor` stays fast without setting `CEF_RS_HW_ENCODER=off`.
+**Encoder controls and diagnostics:**
+
+- Override for benchmarks or debugging: `CEF_RS_HW_ENCODER=auto|off|nvenc|vaapi|amf|qsv|videotoolbox`. Aliases such as `h264_nvenc` are accepted; unknown values behave like `auto`.
+- `CEF_RS_VAAPI_DEVICE` selects a specific DRM render node.
+- `doctor --json` reports `detected_hw_encoder`, `gpu_devices`, `recommended_backend`, and legacy `has_nvenc`.
+- On Linux with no GPU device nodes (`/dev/nvidia*`, `/dev/dri/renderD*`, `/dev/dxg`), the active probe is skipped immediately so `doctor` stays fast without setting `CEF_RS_HW_ENCODER=off`.
 
 ### Native Linux (Ubuntu 24.04)
 
@@ -92,16 +147,16 @@ vulkaninfo --summary           # Vulkan device check
   --backend gpu-vulkan --workers 2 --output /tmp/gpu.mp4 --cef-dir "$CEF_PATH" --overwrite --json
 ```
 
-If `doctor --json` shows `gpu_devices` containing `/dev/dri/renderD*` or `/dev/nvidia*`, start with `--backend gpu-vulkan`; use `gpu-egl` only if the Vulkan/ANGLE path is unavailable. NVIDIA containers/hosts need the NVIDIA driver and `nvidia-container-toolkit` (or host driver exposure) so `/dev/nvidia*` is visible.
+If `doctor --json` lists `/dev/dri/renderD*` or `/dev/nvidia*` in `gpu_devices`, start with `--backend gpu-vulkan`. NVIDIA containers and hosts need the NVIDIA driver and `nvidia-container-toolkit` (or host driver exposure) so `/dev/nvidia*` is visible.
 
-### WSL2 (Windows 11 + WSLg / GPU paravirtualization)
+### WSL2 (Windows 11 + WSLg / GPU Paravirtualization)
 
 1. Install the current **Windows** GPU driver on the host (NVIDIA/AMD/Intel WSL-enabled driver), reboot, then confirm the device is exposed inside WSL:
    ```bash
    ls -l /dev/dxg /dev/dri/renderD* 2>/dev/null
    ```
-   `/dev/dxg` is the WSL2 D3D12 paravirtualization node (recommended backend: **`gpu-vulkan`** via Mesa Dozen/dzn); many setups also expose `/dev/dri/renderD128` for Mesa/EGL/VA-API.
-2. Inside WSL Ubuntu install the userspace Mesa/VA-API/Vulkan packages and tools:
+   `/dev/dxg` is the WSL2 D3D12 paravirtualization node (recommended backend: **`gpu-vulkan`** via Mesa Dozen/dzn). Many setups also expose `/dev/dri/renderD128` for Mesa/EGL/VA-API.
+2. Inside WSL Ubuntu, install the userspace Mesa/VA-API/Vulkan packages and tools:
    ```bash
    sudo apt-get update
    sudo apt-get install -y mesa-vulkan-drivers mesa-va-drivers vainfo vulkan-tools \
@@ -118,83 +173,52 @@ If `doctor --json` shows `gpu_devices` containing `/dev/dri/renderD*` or `/dev/n
    ```
 4. Hardware H.264 in WSL follows the Linux order (`h264_nvenc` → `h264_vaapi` → `h264_qsv` → `libx264`). Ensure the WSL `ffmpeg` build includes the relevant encoder; if the active probe fails, rendering continues automatically with `libx264`.
 
-**Native Windows/macOS note:** the FFmpeg encoder command planner covers `h264_amf`/`h264_qsv`/`h264_nvenc` (Windows) and `h264_videotoolbox` (macOS), but the current IPC/shared-memory/process-supervision layer remains Unix/Linux (see the portability audit in the project notes); native `.exe`/`.app` IPC porting is not part of this change.
+### Native Windows / macOS
+
+The FFmpeg encoder command planner covers `h264_amf`/`h264_qsv`/`h264_nvenc` (Windows) and `h264_videotoolbox` (macOS). The current IPC, shared-memory, and process-supervision layer remains Unix/Linux-specific; native `.exe`/`.app` IPC porting is not part of this release.
 
 ## Benchmarks
 
-**CPU SwiftShader** — 8 vCPU VPS, 15 GiB RAM, `cpu-swiftshader`, `ORBITAL BLOOM` WebGL2 raymarch 60f @ 30fps (Peak Tree RAM dari cgroup `memory.peak`):
+**CPU SwiftShader** — 8 vCPU VPS, 15 GiB RAM, `cpu-swiftshader`, `ORBITAL BLOOM` WebGL2 raymarch 60f @ 30fps (Peak Tree RAM measured from cgroup `memory.peak`):
 
 | Configuration | Wall time | Eff. FPS | Peak Tree RAM | Notes |
 |---|---:|---:|---:|---|
 | 720p, `w=1` | 17.78 s | 3.37 | 461 MB | |
-| 720p, `w=2` | 17.73 s | 3.39 | 518 MB | seri dengan `w=1`, RAM lebih tinggi |
-| 1080p, `w=1` | 38.29 s | 1.57 | 787 MB | **sweet spot CPU**; ~6 core / ~618% CPU |
-| 1080p, `w=4` | 40.30 s | 1.49 | 1,082 MB | lebih lambat dan RAM lebih tinggi |
+| 720p, `w=2` | 17.73 s | 3.39 | 518 MB | tied with `w=1`; higher RAM |
+| 1080p, `w=1` | 38.29 s | 1.57 | 787 MB | **CPU sweet spot**; ~6 cores / ~618% CPU |
+| 1080p, `w=4` | 40.30 s | 1.49 | 1,082 MB | slower and higher RAM |
 | Sentinel-token determinism (`w=4` 10/10, `w=8` 5/5) | bit-exact SHA-256 match | — | — | 0 stale anomalies |
 
-**NVIDIA Tesla T4 + `h264_nvenc`** — 4 vCPU, 31 GiB RAM, driver `580.178.04`, `h264_nvenc` lolos active probe (`doctor --json`), 1080p 60f @ 30fps kecuali disebut lain:
+**NVIDIA Tesla T4 + `h264_nvenc`** — 4 vCPU, 31 GiB RAM, driver `580.178.04`, `h264_nvenc` passes the active probe (`doctor --json`); 1080p 60f @ 30fps unless noted otherwise:
 
 | Scene / configuration | Wall time | Eff. FPS | Peak VRAM | Notes |
 |---|---:|---:|---:|---|
-| `test-scene.html`, `cpu-swiftshader w=1` | 9.38 s | 6.40 | — | baseline CPU |
+| `test-scene.html`, `cpu-swiftshader w=1` | 9.38 s | 6.40 | — | CPU baseline |
 | `test-scene.html`, `gpu-vulkan w=1` + `h264_nvenc` | 7.19 s | 8.34 | 158 MB | |
 | `test-scene.html`, `gpu-egl w=1` + `h264_nvenc` | **6.12 s** | **9.80** | 158 MB | **+53% FPS vs CPU** |
-| `gpu-bench-scene.html` (400 lit instanced WebGL2 cubes), `cpu-swiftshader w=1` | 12.63 s | 4.75 | — | baseline CPU |
+| `gpu-bench-scene.html` (400 lit instanced WebGL2 cubes), `cpu-swiftshader w=1` | 12.63 s | 4.75 | — | CPU baseline |
 | `gpu-bench-scene.html`, `gpu-vulkan w=1` + `h264_nvenc` | **8.73 s** | **6.87** | 158 MB | **~31% wall-time reduction vs CPU** |
 | `h264_nvenc` vs `libx264` — 1080p 120f, `gpu-vulkan w=1` | 13.23 s / 9.07 fps vs 15.39 s / 7.80 fps | — | — | `h264_nvenc` ~20.8% lower elapsed render time |
 | GPU determinism — `gpu-vulkan w=4` + `h264_nvenc`, 60f | — | — | 158 MB | **3/3 SHA-256 match**, 0 stale drops |
 
-**Rekomendasi:** gunakan `--workers 1` untuk CPU SwiftShader; di host ber-GPU gunakan `--backend gpu-egl` atau `--backend gpu-vulkan` dengan `h264_nvenc` (aktif otomatis lewat active probe).
-
-## Robustness Testing (Colab / Kaggle)
-
-Heavy build and robustness testing is intended for hosted notebooks rather than small VPS disks. Open `notebooks/robustness_colab.ipynb` in Colab or Kaggle; it installs dependencies, downloads CEF, builds release binaries, and runs `scripts/robustness-suite.py` (preview determinism, multi-worker MP4 matrices, 1080p, Remotion fixture, audio mux, SSRF/loopback/JS/timeout failures, and MCP cancellation cleanup). Reports are written as `robustness-report.json` and `robustness-report.md` under the notebook work directory.
+**Recommendation:** use `--workers 1` for CPU SwiftShader; on GPU hosts use `--backend gpu-egl` or `--backend gpu-vulkan` with `h264_nvenc` (enabled automatically via active probe).
 
 ## Container, Proxy, and Disk Notes
 
-- **CEF download behind an HTTPS proxy / custom CA:** `scripts/download-cef.sh` first tries `export-cef-dir`, then falls back to `curl` using the system CA bundle and standard `HTTPS_PROXY`/`SSL_CERT_FILE` settings. The fallback downloads the pinned CEF `158.0.7` minimal archive, verifies its SHA-1, extracts it, writes `archive.json`, and validates `include/cef_api_versions.h` before use. Override both `CEF_ARCHIVE_URL` and `CEF_ARCHIVE_SHA1` together when using an internal mirror.
+- **CEF download behind an HTTPS proxy / custom CA:** `scripts/download-cef.sh` first tries `export-cef-dir`, then falls back to `curl` using the system CA bundle and standard `HTTPS_PROXY`/`SSL_CERT_FILE` settings. The fallback downloads the pinned CEF `158.0.7` minimal archive, verifies its SHA-1, extracts it, flattens `Release/*` and `Resources/*` into the CEF root, writes `archive.json`, and validates `include/cef_api_versions.h` before use. Override both `CEF_ARCHIVE_URL` and `CEF_ARCHIVE_SHA1` together when using an internal mirror.
 - **Disk usage:** the unstripped `libcef.so` from the minimal CEF archive is about **1.4 GB**; `.cef/linux64` plus the copy `cef-dll-sys` places under `target/` can require **4–5 GB free** during a source build. `scripts/download-cef.sh` runs `strip --strip-unneeded` on `libcef.so` by default (reduces it to roughly 270 MB here); set `CEF_SKIP_STRIP=1` only for debugging. GitHub Release archives do not bundle CEF, so end users download it once at install time.
 - **D-Bus stderr noise in containers:** Chromium may emit `ERROR:dbus/...` lines when no D-Bus daemon is present. `cef-rs-renderer` filters those known D-Bus lines from worker stderr while forwarding all other worker diagnostics; stdout progress JSON remains clean.
 
-## Usage Examples
+## Testing & Robustness
 
-```bash
-# Deterministic PNG preview (offline WebGL2 cube)
-./cef-rs-renderer render-frame \
-  --allow-file-root "$(pwd)/js-bridge" \
-  --url "file://$(pwd)/js-bridge/test-scene.html" \
-  --frame 0 --frame 15 --frame 30 \
-  --width 640 --height 360 --fps 30 \
-  --output /tmp/preview.png \
-  --cef-dir "$CEF_PATH" \
-  --overwrite --json
-
-# Multi-tab 1080p MP4 render
-./cef-rs-renderer render \
-  --allow-file-root "$(pwd)/js-bridge" \
-  --url "file://$(pwd)/js-bridge/test-scene.html" \
-  --width 1920 --height 1080 --fps 30 --total-frames 120 \
-  --workers 4 --output /tmp/output.mp4 \
-  --cef-dir "$CEF_PATH" \
-  --progress-format json --overwrite --json
-
-# Run the MCP Server (stdio)
-./cef-rs-renderer mcp \
-  --allow-file-root "$(pwd)/js-bridge" \
-  --allowed-dir /tmp \
-  --cef-dir "$CEF_PATH" \
-  --max-concurrent-jobs 1
-```
-
-Exposed MCP tools: `doctor`, `render_frame`, `start_render_job`, `get_render_status`, `cancel_render_job`, `list_render_jobs`.
+- **E2E smoke test:** `scripts/ci-smoke.sh <renderer-bin> <cef-dir> <scene-dir>` checks repeated preview hashes, decodes two multi-worker MP4 renders, asserts the decoded frame count, and verifies non-blank pixels. CI runs it for every push.
+- **Hosted robustness suite:** heavy build and robustness testing is intended for hosted notebooks rather than small VPS disks. Open `notebooks/robustness_colab.ipynb` in Colab or Kaggle; it installs dependencies, downloads CEF, builds release binaries, and runs `scripts/robustness-suite.py` (preview determinism, multi-worker MP4 matrices, 1080p, Remotion fixture, audio mux, SSRF/loopback/JS/timeout failures, and MCP cancellation cleanup). Reports are written as `robustness-report.json` and `robustness-report.md` under the notebook work directory.
 
 ## Security & Deployment Notes
 
 - **Origin allowlist:** HTTP(S) origins are denied by default, including loopback (`127.0.0.1`, `localhost`, `::1`). Pass `--allow-origin <origin>` for each scene origin, for example `--allow-origin http://127.0.0.1:3000`. Cloud metadata and link-local hosts are always denied even if listed. `file://` scenes require `--allow-file-root <directory>`. URL checks run before navigation and on resource requests, but DNS answers are not pinned; render untrusted scenes only in a network-isolated container.
 - **MCP output confinement:** always pass `--allowed-dir <directory>` when launching `cef-rs-renderer mcp`. Without it, output and audio paths anywhere writable by the server user are accepted.
 - **CEF sandbox:** `cef-rs-worker` runs Chromium with `no_sandbox = 1` because headless OSR containers typically lack the required sandbox namespaces. Treat scenes as trusted content and run the renderer as a dedicated unprivileged user/container when processing untrusted input.
-- **E2E verification:** `scripts/ci-smoke.sh <renderer-bin> <cef-dir> <scene-dir>` checks repeated preview hashes, decodes two multi-worker MP4 renders, asserts the decoded frame count, and verifies non-blank pixels. CI runs it for every push.
-- **Container stderr filtering:** expected Chromium D-Bus errors (`ERROR:dbus/...`) are dropped from worker stderr; all other worker diagnostics are forwarded unchanged, and progress JSON on the dedicated IPC pipe is never affected.
 
 ## Deterministic Exit Codes
 
