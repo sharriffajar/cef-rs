@@ -304,19 +304,31 @@ Native Windows x86_64 and macOS Apple Silicon are supported in `v0.2.1` with pla
 | 1080p, `w=4` | 40.30 s | 1.49 | 1,082 MB | slower and higher RAM |
 | Sentinel-token determinism (`w=4` 10/10, `w=8` 5/5) | bit-exact SHA-256 match | — | — | 0 stale anomalies |
 
-**NVIDIA Tesla T4 + `h264_nvenc`** — 4 vCPU, 31 GiB RAM, driver `580.178.04`, `h264_nvenc` passes the active probe (`doctor --json`); 1080p 60f @ 30fps unless noted otherwise:
+**NVIDIA Tesla T4 + `h264_nvenc`** — Kaggle, 4 vCPU, 2× Tesla T4, driver `580.178.04`, `v0.2.1` prebuilt, 1080p @ 30fps, 2-run medians unless noted otherwise:
 
 | Scene / configuration | Wall time | Eff. FPS | Peak VRAM | Notes |
 |---|---:|---:|---:|---|
-| `test-scene.html`, `cpu-swiftshader w=1` | 9.38 s | 6.40 | — | CPU baseline |
-| `test-scene.html`, `gpu-vulkan w=1` + `h264_nvenc` | 7.19 s | 8.34 | 158 MB | |
-| `test-scene.html`, `gpu-egl w=1` + `h264_nvenc` | **6.12 s** | **9.80** | 158 MB | **+53% FPS vs CPU** |
-| `gpu-bench-scene.html` (400 lit instanced WebGL2 cubes), `cpu-swiftshader w=1` | 12.63 s | 4.75 | — | CPU baseline |
-| `gpu-bench-scene.html`, `gpu-vulkan w=1` + `h264_nvenc` | **8.73 s** | **6.87** | 158 MB | **~31% wall-time reduction vs CPU** |
-| `h264_nvenc` vs `libx264` — 1080p 120f, `gpu-vulkan w=1` | 13.23 s / 9.07 fps vs 15.39 s / 7.80 fps | — | — | `h264_nvenc` ~20.8% lower elapsed render time |
-| GPU determinism — `gpu-vulkan w=4` + `h264_nvenc`, 60f | — | — | 158 MB | **3/3 SHA-256 match**, 0 stale drops |
+| `test-scene.html` (60f), `cpu-swiftshader w=1` | 8.29 s | 7.30 | 0 MB | CPU baseline |
+| `test-scene.html` (60f), `gpu-vulkan w=1` + `h264_nvenc` | **8.17 s** | **7.39** | 158 MB | **fastest T4 config** |
+| `test-scene.html` (60f), `gpu-egl w=1` + `h264_nvenc` | 9.09 s | 6.73 | 158 MB | no `ReadPixels` stderr warning |
+| `gpu-bench-scene.html` (400 lit WebGL2 cubes, 60f), `cpu-swiftshader w=1` | 13.23 s | 4.54 | 0 MB | CPU baseline |
+| `gpu-bench-scene.html` (60f), `gpu-vulkan w=1` + `h264_nvenc` | **8.94 s** | **6.71** | 158 MB | **32.4% faster than CPU** |
+| `gpu-bench-scene.html` (60f), `gpu-egl w=1` + `h264_nvenc` | 9.94 s | 6.07 | 158 MB | |
+| `test-scene.html` (120f), `gpu-vulkan w=1`, `CEF_RS_HW_ENCODER=auto` (`h264_nvenc`) | **12.02 s** | **9.99** | 158 MB | 588,610 B; **16.6% faster with NVENC** |
+| `test-scene.html` (120f), `gpu-vulkan w=1`, `CEF_RS_HW_ENCODER=off` (`libx264`) | 14.41 s | 8.41 | — | 340,376 B |
+| GPU determinism (`gpu-egl`, `w=2` and `w=4`, 60f) | — | — | 158 MB | **4/4 bit-exact SHA-256 match** (`1fb607a1…`), 0 stale drops |
 
-**Recommendation:** use `--workers 1` for CPU SwiftShader and for single-iGPU laptops (e.g., AMD Radeon 610M); on discrete/multi-GPU hosts use `--backend gpu-egl` or `--backend gpu-vulkan` with the vendor-preferred hardware encoder (enabled automatically via active probe).
+**Windows 11 consumer laptop — AMD Ryzen 3 7320U / Radeon 610M iGPU** — 8 GB RAM, `v0.2.1` prebuilt, `gpu-d3d11` + `h264_amf`, procedural WebGL2 scene *Neon Orbit*, 240 frames @ 30fps:
+
+| Configuration | Per-frame time | Eff. FPS | Notes |
+|---|---:|---:|---|
+| `720p w=1` | 69.9 ms/f | 14.3 | |
+| `720p w=2` | **54–57 ms/f** | **17.6–18.4** | **+23% vs w=1** — 8 s clip in 13.5 s |
+| `1080p w=1` | 122 ms/f | 8.2 | |
+| `1080p w=2` | **99.8 ms/f** | **10.0** | |
+| `720p w=2`, `CEF_RS_HW_ENCODER=off` (`libx264`) | 75.7 ms/f | — | ~8% slower than `h264_amf` |
+
+**Worker Tuning:** Use `--workers 1` as the default for short clips and single-GPU Linux hosts; on longer (200+ frame) shader-heavy clips on 4C/8T+ hosts, `--workers 2` can gain ~20% throughput, while `--workers 3+` typically degrades speed due to GPU contention.
 
 ## Container, Proxy, and Disk Notes
 
