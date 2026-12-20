@@ -231,7 +231,8 @@ impl LinuxDmaBufCaptureBackend {
             p_queue_priorities: priorities.as_ptr(),
             ..Default::default()
         }];
-        let ext_ptrs: Vec<*const i8> = required.iter().map(|c| c.as_ptr()).collect();
+        let ext_ptrs: Vec<*const std::os::raw::c_char> =
+            required.iter().map(|c| c.as_ptr()).collect();
         let device_info = vk::DeviceCreateInfo {
             queue_create_info_count: 1,
             p_queue_create_infos: queue_infos.as_ptr(),
