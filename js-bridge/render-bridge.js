@@ -95,7 +95,8 @@
     setImportantStyle(frameSentinel, "display", "block");
     setImportantStyle(frameSentinel, "pointer-events", "none");
     setImportantStyle(frameSentinel, "z-index", "2147483647");
-    setImportantStyle(frameSentinel, "background-color", `rgb(${r}, ${g}, ${b})`);
+    // Explicit alpha=1 keeps the sentinel strip opaque in transparent mode so RGB_premul == RGB_straight.
+    setImportantStyle(frameSentinel, "background-color", `rgba(${r}, ${g}, ${b}, 1)`);
     frameSentinel.setAttribute("data-cef-rs-frame", String(frame));
   };
 

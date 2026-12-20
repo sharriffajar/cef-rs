@@ -17,6 +17,8 @@ pub mod shm {
         slot_count: usize,
         slot_bytes: usize,
         total_bytes: usize,
+        width: u32,
+        height: u32,
     }
 
     unsafe impl Send for WorkerShm {}
@@ -109,10 +111,20 @@ pub mod shm {
             slot_count,
             slot_bytes,
             total_bytes,
+            width,
+            height,
         })
     }
 
     impl WorkerShm {
+        pub fn width(&self) -> u32 {
+            self.width
+        }
+
+        pub fn height(&self) -> u32 {
+            self.height
+        }
+
         pub fn write_slot(&self, slot_id: usize, data: &[u8]) -> RenderResult<()> {
             if slot_id >= self.slot_count {
                 return Err(StructuredError::new(

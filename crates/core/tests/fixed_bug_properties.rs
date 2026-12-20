@@ -253,6 +253,7 @@ proptest! {
         let msg = WorkerMessage::WorkerReady {
             tabs,
             protocol_version,
+            caps: Default::default(),
         };
         let wire = serde_json::to_string(&msg).unwrap();
         prop_assert!(!wire.contains('\n') && !wire.contains('\r'), "not NDJSON: {wire}");
@@ -269,6 +270,7 @@ proptest! {
             WorkerMessage::WorkerReady {
                 tabs: decoded_tabs,
                 protocol_version: decoded_version,
+                ..
             } => {
                 prop_assert_eq!(decoded_tabs, tabs);
                 prop_assert_eq!(decoded_version, protocol_version);

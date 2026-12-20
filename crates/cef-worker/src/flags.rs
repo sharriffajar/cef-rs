@@ -1,4 +1,7 @@
-use cef_rs_core::{RenderBackend, SecurityPolicy};
+use cef_rs_core::{
+    AlphaCodec, AlphaMode, BeginFrameMode, CaptureConfig, CaptureMode, ErrorCode, RenderBackend,
+    RenderResult, SecurityPolicy, StructuredError,
+};
 use clap::{Parser, ValueEnum};
 use std::path::PathBuf;
 
@@ -55,6 +58,16 @@ pub struct WorkerArgs {
     pub allow_file_root: Option<PathBuf>,
     #[arg(long, default_value_t = 30_000)]
     pub frame_timeout_ms: u64,
+    #[arg(long, default_value = "auto", value_parser = ["auto", "gpu", "cpu"])]
+    pub capture_mode: String,
+    #[arg(long, default_value = "auto", value_parser = ["auto", "external", "raf"])]
+    pub begin_frame_mode: String,
+    #[arg(long, default_value_t = false)]
+    pub transparent: bool,
+    #[arg(long, default_value = "auto", value_parser = ["auto", "vp9", "prores4444", "ffv1", "raw-rgba", "png"])]
+    pub alpha_codec: String,
+    #[arg(long, default_value = "straight", value_parser = ["straight", "premultiplied"])]
+    pub alpha_mode: String,
     #[arg(long)]
     pub progress_fd: Option<i32>,
     #[arg(long)]
@@ -78,6 +91,57 @@ impl WorkerArgs {
             allow_file_root: self.allow_file_root.clone(),
             allowed_dir: None,
         }
+    }
+
+    pub fn capture_config(&self) -> RenderResult<CaptureConfig> {
+        let capture_mode: CaptureMode = self.capture_mode.parse().map_err(|msg: String| {
+            StructuredError::new(
+                ErrorCode::InvalidArguments,
+                msg,
+                "Use auto, gpu, or cpu.",
+                false,
+            )
+        })?;
+        if capture_mode == CaptureMode::Gpu {
+            return Err(StructuredError::new(
+                ErrorCode::InvalidArguments,
+                "--capture-mode gpu is not available in PR 1; GPU capture backends are not implemented yet.",
+                "Use --capture-mode auto (resolves to CpuOnPaint) or --capture-mode cpu.",
+                false,
+            ));
+        }
+        let begin_frame_mode: BeginFrameMode =
+            self.begin_frame_mode.parse().map_err(|msg: String| {
+                StructuredError::new(
+                    ErrorCode::InvalidArguments,
+                    msg,
+                    "Use auto, external, or raf.",
+                    false,
+                )
+            })?;
+        let alpha_codec: AlphaCodec = self.alpha_codec.parse().map_err(|msg: String| {
+            StructuredError::new(
+                ErrorCode::InvalidArguments,
+                msg,
+                "Use auto, vp9, prores4444, ffv1, raw-rgba, or png.",
+                false,
+            )
+        })?;
+        let alpha_mode: AlphaMode = self.alpha_mode.parse().map_err(|msg: String| {
+            StructuredError::new(
+                ErrorCode::InvalidArguments,
+                msg,
+                "Use straight or premultiplied.",
+                false,
+            )
+        })?;
+        Ok(CaptureConfig {
+            capture_mode,
+            begin_frame_mode,
+            transparent: self.transparent,
+            alpha_codec,
+            alpha_mode,
+        })
     }
 
     pub fn effective_tabs(&self) -> usize {

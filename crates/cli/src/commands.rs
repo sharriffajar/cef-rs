@@ -4,8 +4,9 @@ use cef_rs_core::{
 };
 use cef_rs_mcp::{run_mcp_stdio_server, McpServerConfig};
 use cef_rs_runtime::{
-    run_doctor, run_preview_job, run_render_job, CancellationHandle, ProgressCallback,
-    RuntimeContext,
+    resolve_capture_config, run_doctor, run_preview_job_with_capture, run_render_job_with_capture,
+    AlphaCodec, AlphaMode, BeginFrameMode, CancellationHandle, CaptureConfig, CaptureMode,
+    ProgressCallback, RuntimeContext,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -32,6 +33,69 @@ pub enum ProgressFormat {
     Text,
     Json,
     None,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct CaptureFlags {
+    /// Capture backend selection (PR 1: auto resolves to CpuOnPaint; gpu fails fast).
+    #[arg(long, default_value = "auto", value_parser = ["auto", "gpu", "cpu"])]
+    pub capture_mode: String,
+    /// Begin-frame scheduling mode.
+    #[arg(long, default_value = "auto", value_parser = ["auto", "external", "raf"])]
+    pub begin_frame_mode: String,
+    /// Preserve alpha end-to-end (rejects .mp4/H.264).
+    #[arg(long, default_value_t = false)]
+    pub transparent: bool,
+    /// Alpha encoder/codec for transparent output (inferred from extension when auto).
+    #[arg(long, default_value = "auto", value_parser = ["auto", "vp9", "prores4444", "ffv1", "raw-rgba", "png"])]
+    pub alpha_codec: String,
+    /// Alpha representation delivered to the encoder.
+    #[arg(long, default_value = "straight", value_parser = ["straight", "premultiplied"])]
+    pub alpha_mode: String,
+}
+
+impl CaptureFlags {
+    pub fn defaults() -> Self {
+        Self {
+            capture_mode: "auto".to_string(),
+            begin_frame_mode: "auto".to_string(),
+            transparent: false,
+            alpha_codec: "auto".to_string(),
+            alpha_mode: "straight".to_string(),
+        }
+    }
+
+    pub fn resolve(
+        &self,
+        output_path: &std::path::Path,
+    ) -> cef_rs_core::RenderResult<CaptureConfig> {
+        let parse_err = |msg: String| {
+            StructuredError::new(
+                ErrorCode::InvalidArguments,
+                msg,
+                "Check --help for valid values.",
+                false,
+            )
+        };
+        let capture_mode: CaptureMode = self.capture_mode.parse().map_err(parse_err)?;
+        let begin_frame_mode: BeginFrameMode = self.begin_frame_mode.parse().map_err(parse_err)?;
+        let alpha_codec: AlphaCodec = self.alpha_codec.parse().map_err(parse_err)?;
+        let alpha_mode: AlphaMode = self.alpha_mode.parse().map_err(parse_err)?;
+        resolve_capture_config(
+            capture_mode,
+            begin_frame_mode,
+            self.transparent,
+            alpha_codec,
+            alpha_mode,
+            output_path,
+        )
+    }
+}
+
+impl Default for CaptureFlags {
+    fn default() -> Self {
+        Self::defaults()
+    }
 }
 
 #[derive(Debug, Clone, Args)]
@@ -96,6 +160,8 @@ pub enum Commands {
         #[arg(long, default_value_t = false)]
         no_bridge: bool,
         #[command(flatten)]
+        capture: CaptureFlags,
+        #[command(flatten)]
         security: SecurityFlags,
         #[arg(long)]
         json: bool,
@@ -130,6 +196,8 @@ pub enum Commands {
         progress_format: ProgressFormat,
         #[arg(long, default_value_t = false)]
         overwrite: bool,
+        #[command(flatten)]
+        capture: CaptureFlags,
         #[command(flatten)]
         security: SecurityFlags,
         #[arg(long)]
@@ -265,10 +333,15 @@ pub fn dispatch(cli: Cli) -> u8 {
             frame_timeout_ms,
             overwrite,
             no_bridge,
+            capture,
             security,
             json: as_json,
         } => {
             let ctx = security.into_runtime_context();
+            let capture = match capture.resolve(&output) {
+                Ok(capture) => capture,
+                Err(err) => return emit_err(as_json, &err),
+            };
             let job = PreviewJob {
                 url,
                 frames,
@@ -282,7 +355,7 @@ pub fn dispatch(cli: Cli) -> u8 {
                 overwrite,
                 no_bridge,
             };
-            match run_preview_job(&ctx, &job, CancellationHandle::new()) {
+            match run_preview_job_with_capture(&ctx, &job, capture, CancellationHandle::new()) {
                 Ok(res) => emit_ok(as_json, &res, || {
                     format!(
                         "Rendered {} preview frame(s) in {}ms -> {}",
@@ -313,10 +386,15 @@ pub fn dispatch(cli: Cli) -> u8 {
             frame_timeout_ms,
             progress_format,
             overwrite,
+            capture,
             security,
             json: as_json,
         } => {
             let ctx = security.into_runtime_context();
+            let capture = match capture.resolve(&output) {
+                Ok(capture) => capture,
+                Err(err) => return emit_err(as_json, &err),
+            };
             let job = RenderJob {
                 url,
                 width,
@@ -336,7 +414,13 @@ pub fn dispatch(cli: Cli) -> u8 {
                 ProgressFormat::Json => Some(Arc::new(write_progress_json)),
                 ProgressFormat::Text => Some(Arc::new(write_progress_text)),
             };
-            match run_render_job(&ctx, &job, CancellationHandle::new(), progress_cb) {
+            match run_render_job_with_capture(
+                &ctx,
+                &job,
+                capture,
+                CancellationHandle::new(),
+                progress_cb,
+            ) {
                 Ok(s) => emit_ok(as_json, &s, || {
                     format!(
                         "Rendered {} frames in {}ms using {} worker(s) -> {}",
@@ -422,6 +506,114 @@ mod tests {
                 ev.event, ev.completed_frames, ev.total_frames, ev.active_workers, fps_s, eta_s
             );
             assert_eq!(out, expected);
+        }
+    }
+}
+
+#[cfg(test)]
+mod capture_cli_tests {
+    use super::*;
+    use clap::Parser;
+
+    fn base_render_args() -> Vec<&'static str> {
+        vec![
+            "cef-rs-renderer",
+            "render",
+            "--url",
+            "file:///tmp/scene.html",
+            "--width",
+            "640",
+            "--height",
+            "360",
+            "--fps",
+            "30",
+            "--total-frames",
+            "2",
+            "--output",
+            "/tmp/out.mp4",
+        ]
+    }
+
+    #[test]
+    fn capture_flags_are_backward_compatible_and_parse_optional_values() {
+        let cli = Cli::try_parse_from(base_render_args()).unwrap();
+        match cli.command {
+            Commands::Render { capture, .. } => {
+                assert_eq!(capture.capture_mode, "auto");
+                assert_eq!(capture.begin_frame_mode, "auto");
+                assert!(!capture.transparent);
+                assert_eq!(capture.alpha_codec, "auto");
+                assert_eq!(capture.alpha_mode, "straight");
+                assert_eq!(
+                    capture
+                        .resolve(std::path::Path::new("/tmp/out.mp4"))
+                        .unwrap(),
+                    CaptureConfig::default()
+                );
+            }
+            _ => panic!("expected render"),
+        }
+
+        let mut args = base_render_args();
+        args.extend([
+            "--capture-mode",
+            "cpu",
+            "--begin-frame-mode",
+            "external",
+            "--transparent",
+            "--alpha-codec",
+            "vp9",
+            "--alpha-mode",
+            "premultiplied",
+        ]);
+        // Keep .mp4 output to prove explicit transparent+mp4 fails at resolution.
+        let cli = Cli::try_parse_from(args).unwrap();
+        match cli.command {
+            Commands::Render { capture, .. } => {
+                assert_eq!(capture.capture_mode, "cpu");
+                assert_eq!(capture.begin_frame_mode, "external");
+                assert!(capture.transparent);
+                assert_eq!(capture.alpha_codec, "vp9");
+                assert_eq!(capture.alpha_mode, "premultiplied");
+                let err = capture
+                    .resolve(std::path::Path::new("/tmp/out.mp4"))
+                    .unwrap_err();
+                assert_eq!(err.code, ErrorCode::InvalidArguments);
+            }
+            _ => panic!("expected render"),
+        }
+    }
+
+    #[test]
+    fn transparent_alpha_codec_inference_and_gpu_fail_fast_from_cli() {
+        let mut args = base_render_args();
+        let pos = args.iter().position(|a| *a == "--output").unwrap();
+        args[pos + 1] = "/tmp/out.webm";
+        args.push("--transparent");
+        let cli = Cli::try_parse_from(args).unwrap();
+        match cli.command {
+            Commands::Render {
+                capture, output, ..
+            } => {
+                let cfg = capture.resolve(&output).unwrap();
+                assert!(cfg.transparent);
+                assert_eq!(cfg.alpha_codec, AlphaCodec::Vp9);
+            }
+            _ => panic!("expected render"),
+        }
+
+        let mut args = base_render_args();
+        args.extend(["--capture-mode", "gpu"]);
+        let cli = Cli::try_parse_from(args).unwrap();
+        match cli.command {
+            Commands::Render {
+                capture, output, ..
+            } => {
+                let err = capture.resolve(&output).unwrap_err();
+                assert_eq!(err.code, ErrorCode::InvalidArguments);
+                assert!(err.message.contains("--capture-mode gpu"));
+            }
+            _ => panic!("expected render"),
         }
     }
 }
