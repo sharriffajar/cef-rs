@@ -13,7 +13,7 @@ fn invalid(message: impl Into<String>, hint: impl Into<String>) -> StructuredErr
 }
 
 pub fn validate_capture_mode(capture_mode: CaptureMode) -> RenderResult<()> {
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     if capture_mode == CaptureMode::Gpu {
         return Err(invalid(
             "--capture-mode gpu is not supported on this platform (GPU capture backends exist for Linux and Windows only).",
@@ -154,13 +154,13 @@ mod tests {
             AlphaMode::Straight,
             &PathBuf::from("out.mp4"),
         );
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         {
             let gpu_err = gpu_result.unwrap_err();
             assert_eq!(gpu_err.code, ErrorCode::InvalidArguments);
             assert!(gpu_err.message.contains("gpu"));
         }
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         {
             assert_eq!(gpu_result.unwrap().capture_mode, CaptureMode::Gpu);
         }

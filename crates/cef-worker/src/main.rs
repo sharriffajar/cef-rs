@@ -7,6 +7,8 @@ mod stepper;
 
 #[cfg(target_os = "linux")]
 use crate::platform::capture::linux_dmabuf::LinuxDmaBufCaptureBackend;
+#[cfg(target_os = "macos")]
+use crate::platform::capture::macos_iosurface::MacOsIoSurfaceCaptureBackend;
 #[cfg(target_os = "windows")]
 use crate::platform::capture::win_d3d11::WinD3D11CaptureBackend;
 use app::WorkerApp;
@@ -19,13 +21,15 @@ use cef_rs_core::{
     expand_preview_paths, planned_pixel_format, ActiveCaptureCaps, ErrorCode, FrameSink,
     StructuredError, WorkerCommand, WorkerMessage, WORKER_PROTOCOL_VERSION,
 };
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use cef_rs_core::{CaptureMode, PixelFormat};
 use cef_rs_encoder::PngSink;
 use clap::Parser;
 use client::{dispatch_action, ShutdownCoordinator, WorkerClient};
 #[cfg(target_os = "linux")]
 use client::{install_linux_capture_context, LinuxCaptureContext};
+#[cfg(target_os = "macos")]
+use client::{install_mac_capture_context, MacCaptureContext};
 #[cfg(target_os = "windows")]
 use client::{install_win_capture_context, WinCaptureContext};
 use flags::{WorkerArgs, WorkerMode};
@@ -417,7 +421,56 @@ fn main() {
         }
     }
 
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    if args.mode == WorkerMode::Render
+        && capture.capture_mode != CaptureMode::Cpu
+        && args.backend.is_gpu()
+    {
+        let pix_fmt = if capture.transparent {
+            PixelFormat::Bgra8
+        } else {
+            PixelFormat::Nv12
+        };
+        match MacOsIoSurfaceCaptureBackend::new(args.width, args.height, pix_fmt, args.fps) {
+            Ok(backend) => {
+                let backend = Arc::new(Mutex::new(backend));
+                let ctx = Arc::new(MacCaptureContext {
+                    backend,
+                    shm: shm.clone(),
+                    config: capture.clone(),
+                });
+                install_mac_capture_context(Arc::clone(&ctx));
+                accelerated_context_present = true;
+                let _ = ctx;
+                accelerated_caps = Some(ActiveCaptureCaps {
+                    backend: "mac-iosurface".to_string(),
+                    pix_fmt: planned_pixel_format(&capture, args.backend.is_gpu()),
+                    frame_bytes: planned_pixel_format(&capture, args.backend.is_gpu())
+                        .frame_bytes(args.width, args.height)
+                        .unwrap_or(0),
+                    begin_frame_active: true,
+                    fallback_reason: None,
+                });
+            }
+            Err(err) => {
+                if capture.capture_mode == CaptureMode::Gpu {
+                    fail_and_exit(&progress, err);
+                } else {
+                    accelerated_caps = Some(ActiveCaptureCaps {
+                        backend: "cpu-onpaint".to_string(),
+                        pix_fmt: PixelFormat::Bgra8,
+                        frame_bytes: (args.width as usize)
+                            .saturating_mul(args.height as usize)
+                            .saturating_mul(4),
+                        begin_frame_active: true,
+                        fallback_reason: Some(err.message),
+                    });
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     if capture.capture_mode == CaptureMode::Gpu && !accelerated_context_present {
         let reason = accelerated_caps
             .as_ref()

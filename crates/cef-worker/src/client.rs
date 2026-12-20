@@ -69,6 +69,34 @@ fn linux_capture_context() -> Option<&'static Arc<LinuxCaptureContext>> {
     LINUX_CAPTURE_CONTEXT.get()
 }
 
+#[cfg(target_os = "macos")]
+use crate::platform::capture::macos_iosurface::MacOsIoSurfaceCaptureBackend;
+#[cfg(target_os = "macos")]
+use crate::platform::capture::CaptureConfig as MacCaptureConfig;
+#[cfg(target_os = "macos")]
+use crate::shm::WorkerShm as MacWorkerShm;
+
+#[cfg(target_os = "macos")]
+pub struct MacCaptureContext {
+    pub backend: Arc<Mutex<MacOsIoSurfaceCaptureBackend>>,
+    pub shm: Option<Arc<MacWorkerShm>>,
+    pub config: MacCaptureConfig,
+}
+
+#[cfg(target_os = "macos")]
+static MAC_CAPTURE_CONTEXT: std::sync::OnceLock<Arc<MacCaptureContext>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+pub fn install_mac_capture_context(ctx: Arc<MacCaptureContext>) {
+    let _ = MAC_CAPTURE_CONTEXT.set(ctx);
+}
+
+#[cfg(target_os = "macos")]
+fn mac_capture_context() -> Option<&'static Arc<MacCaptureContext>> {
+    MAC_CAPTURE_CONTEXT.get()
+}
+
 pub struct ShutdownCoordinator {
     pub shutdown_requested: AtomicBool,
     pub closed_tabs: AtomicUsize,
@@ -230,7 +258,7 @@ wrap_render_handler! {
             dispatch_action(browser, action, &self.coordinator);
         }
 
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         fn on_accelerated_paint(
             &self,
             _browser: Option<&mut Browser>,
@@ -292,7 +320,22 @@ wrap_render_handler! {
                 );
                 let _ = backend.submit_accelerated_paint(info);
             }
-            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+            #[cfg(target_os = "macos")]
+            if let Some(ctx) = mac_capture_context() {
+                let mut backend = ctx.backend.lock().unwrap();
+                backend.begin_accelerated_frame(
+                    0,
+                    frame,
+                    shm_slot,
+                    token,
+                    ctx.shm.clone(),
+                    ctx.config.clone(),
+                    Some(on_ready),
+                    Some(on_stale),
+                );
+                let _ = backend.submit_accelerated_paint(info);
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
             let _ = (token, on_ready, on_stale);
         }
     }

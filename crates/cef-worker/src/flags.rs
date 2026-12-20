@@ -102,7 +102,7 @@ impl WorkerArgs {
                 false,
             )
         })?;
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         if capture_mode == CaptureMode::Gpu {
             return Err(StructuredError::new(
                 ErrorCode::InvalidArguments,
