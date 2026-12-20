@@ -31,12 +31,31 @@ pub mod shm {
             .collect()
     }
 
+    #[allow(dead_code)]
     pub fn open_for_worker(
+        shm_fd: Option<i32>,
+        shm_name: Option<&str>,
+        slot_count: usize,
+        width: u32,
+        height: u32,
+    ) -> RenderResult<WorkerShm> {
+        open_for_worker_with_format(
+            shm_fd,
+            shm_name,
+            slot_count,
+            width,
+            height,
+            cef_rs_core::PixelFormat::Bgra8,
+        )
+    }
+
+    pub fn open_for_worker_with_format(
         _shm_fd: Option<i32>,
         shm_name: Option<&str>,
         slot_count: usize,
         width: u32,
         height: u32,
+        pix_fmt: cef_rs_core::PixelFormat,
     ) -> RenderResult<WorkerShm> {
         let name = shm_name.ok_or_else(|| {
             StructuredError::new(
@@ -54,17 +73,14 @@ pub mod shm {
                 false,
             ));
         }
-        let slot_bytes = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|px| px.checked_mul(4))
-            .ok_or_else(|| {
-                StructuredError::new(
-                    ErrorCode::InvalidArguments,
-                    format!("BGRA frame size overflow for {width}x{height}."),
-                    "Use standard video resolutions up to 7680x4320.",
-                    false,
-                )
-            })?;
+        let slot_bytes = pix_fmt.frame_bytes(width, height).ok_or_else(|| {
+            StructuredError::new(
+                ErrorCode::InvalidArguments,
+                format!("Capture frame size overflow for {width}x{height} ({pix_fmt:?})."),
+                "Use standard video resolutions up to 7680x4320.",
+                false,
+            )
+        })?;
         let total_bytes = slot_count.checked_mul(slot_bytes).ok_or_else(|| {
             StructuredError::new(
                 ErrorCode::InvalidArguments,

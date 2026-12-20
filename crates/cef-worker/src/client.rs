@@ -1,3 +1,9 @@
+#[cfg(target_os = "windows")]
+use crate::platform::capture::win_d3d11::WinD3D11CaptureBackend;
+#[cfg(target_os = "windows")]
+use crate::platform::capture::CaptureConfig;
+#[cfg(target_os = "windows")]
+use crate::shm::WorkerShm;
 use crate::stepper::{FrameStepper, PumpSignal, StepperAction};
 use cef::{
     rc::Rc, wrap_client, wrap_display_handler, wrap_life_span_handler, wrap_load_handler,
@@ -13,6 +19,27 @@ use cef::{
 use cef_rs_core::SecurityPolicy;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+#[cfg(target_os = "windows")]
+pub struct WinCaptureContext {
+    pub backend: Arc<Mutex<WinD3D11CaptureBackend>>,
+    pub shm: Option<Arc<WorkerShm>>,
+    pub config: CaptureConfig,
+}
+
+#[cfg(target_os = "windows")]
+static WIN_CAPTURE_CONTEXT: std::sync::OnceLock<Arc<WinCaptureContext>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "windows")]
+pub fn install_win_capture_context(ctx: Arc<WinCaptureContext>) {
+    let _ = WIN_CAPTURE_CONTEXT.set(ctx);
+}
+
+#[cfg(target_os = "windows")]
+fn win_capture_context() -> Option<&'static Arc<WinCaptureContext>> {
+    WIN_CAPTURE_CONTEXT.get()
+}
 
 pub struct ShutdownCoordinator {
     pub shutdown_requested: AtomicBool,
@@ -173,6 +200,55 @@ wrap_render_handler! {
             let slice = unsafe { std::slice::from_raw_parts(buffer, (width as usize) * (height as usize) * 4) };
             let action = self.stepper.lock().unwrap().on_paint(width as u32, height as u32, slice);
             dispatch_action(browser, action, &self.coordinator);
+        }
+
+        #[cfg(target_os = "windows")]
+        fn on_accelerated_paint(
+            &self,
+            _browser: Option<&mut Browser>,
+            type_: PaintElementType,
+            _dirty_rects: Option<&[Rect]>,
+            info: Option<&cef::AcceleratedPaintInfo>,
+        ) {
+            if type_ != PaintElementType::VIEW {
+                return;
+            }
+            let (Some(info), Some(ctx)) = (info, win_capture_context()) else {
+                return;
+            };
+            let pending = self.stepper.lock().unwrap().pending_accelerated_paint();
+            let Some((frame, shm_slot)) = pending else {
+                return;
+            };
+            let token = crate::platform::capture::frame_sentinel_token_for(frame);
+            let stepper = Arc::clone(&self.stepper);
+            let ready_stepper = Arc::clone(&self.stepper);
+            let on_ready = Arc::new(move |p: crate::platform::capture::PendingGpuFrame| {
+                ready_stepper
+                    .lock()
+                    .unwrap()
+                    .complete_accelerated_frame(p.frame, p.slot_id);
+            });
+            let on_stale = Arc::new(move |p: crate::platform::capture::PendingGpuFrame| {
+                stepper.lock().unwrap().on_accelerated_stale(p.frame);
+            });
+            let _ = self
+                .stepper
+                .lock()
+                .unwrap()
+                .notify_accelerated_sentinel_verified();
+            let mut backend = ctx.backend.lock().unwrap();
+            backend.begin_accelerated_frame(
+                0,
+                frame,
+                shm_slot,
+                token,
+                ctx.shm.clone(),
+                ctx.config.clone(),
+                Some(on_ready),
+                Some(on_stale),
+            );
+            let _ = backend.submit_accelerated_paint(info);
         }
     }
 }

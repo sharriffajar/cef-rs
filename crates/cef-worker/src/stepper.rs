@@ -404,6 +404,40 @@ impl FrameStepper {
         self.capture_config = capture_config;
     }
 
+    /// Returns `(frame, shm_slot)` while awaiting an OnAcceleratedPaint frame.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn pending_accelerated_paint(&self) -> Option<(u32, usize)> {
+        match self.state {
+            StepperState::AwaitingPaint { frame, slot_id } => Some((frame, slot_id)),
+            _ => None,
+        }
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn notify_accelerated_sentinel_verified(&self) {
+        self.pump_signal.schedule_work(0);
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn complete_accelerated_frame(&mut self, frame: u32, slot_id: usize) {
+        if self.state != (StepperState::AwaitingPaint { frame, slot_id }) {
+            return;
+        }
+        self.frame_counter += 1;
+        self.transition(StepperState::Idle);
+        self.emit(&WorkerMessage::FrameReady {
+            tab_id: self.tab_id,
+            frame,
+            slot_id,
+        });
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn on_accelerated_stale(&mut self, _frame: u32) {
+        self.stale_paint_drops += 1;
+        self.pump_signal.schedule_work(0);
+    }
+
     pub fn is_terminal(&self) -> bool {
         matches!(self.state, StepperState::Closing)
     }

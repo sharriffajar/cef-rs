@@ -9,8 +9,8 @@ pub mod security;
 pub mod sink;
 
 pub use capture::{
-    ActiveCaptureCaps, AlphaCodec, AlphaMode, BeginFrameMode, CaptureConfig, CaptureMode,
-    PixelFormat,
+    planned_pixel_format, ActiveCaptureCaps, AlphaCodec, AlphaMode, BeginFrameMode, CaptureConfig,
+    CaptureMode, PixelFormat,
 };
 pub use chunker::FrameDispatcher;
 pub use config::{

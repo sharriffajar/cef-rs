@@ -5,6 +5,8 @@ mod platform;
 mod shm;
 mod stepper;
 
+#[cfg(target_os = "windows")]
+use crate::platform::capture::win_d3d11::WinD3D11CaptureBackend;
 use app::WorkerApp;
 use cef::{
     args::Args, browser_host_create_browser_sync, do_message_loop_work, execute_process,
@@ -12,12 +14,16 @@ use cef::{
     LogSeverity, Settings, WindowInfo,
 };
 use cef_rs_core::{
-    expand_preview_paths, ActiveCaptureCaps, ErrorCode, FrameSink, StructuredError, WorkerCommand,
-    WorkerMessage, WORKER_PROTOCOL_VERSION,
+    expand_preview_paths, planned_pixel_format, ActiveCaptureCaps, ErrorCode, FrameSink,
+    StructuredError, WorkerCommand, WorkerMessage, WORKER_PROTOCOL_VERSION,
 };
+#[cfg(target_os = "windows")]
+use cef_rs_core::{CaptureMode, PixelFormat};
 use cef_rs_encoder::PngSink;
 use clap::Parser;
 use client::{dispatch_action, ShutdownCoordinator, WorkerClient};
+#[cfg(target_os = "windows")]
+use client::{install_win_capture_context, WinCaptureContext};
 use flags::{WorkerArgs, WorkerMode};
 use shm::WorkerShm;
 use std::collections::{HashMap, VecDeque};
@@ -211,12 +217,14 @@ fn main() {
             "Launch via cef-rs-renderer.",
             &progress,
         );
-        match platform::shm::open_for_worker(
+        let planned_pix_fmt = planned_pixel_format(&capture, args.backend.is_gpu());
+        match platform::shm::open_for_worker_with_format(
             args.shm_fd,
             args.shm_name.as_deref(),
             slot_count,
             args.width,
             args.height,
+            planned_pix_fmt,
         ) {
             Ok(mapped) => Some(Arc::new(mapped)),
             Err(err) => fail_and_exit(&progress, err),
@@ -305,6 +313,56 @@ fn main() {
         stepper.lock().unwrap().set_capture_config(capture.clone());
     }
 
+    #[cfg(target_os = "windows")]
+    let mut win_capture_context: Option<Arc<WinCaptureContext>> = None;
+    #[cfg(target_os = "windows")]
+    let mut win_caps: Option<ActiveCaptureCaps> = None;
+    #[cfg(target_os = "windows")]
+    if args.mode == WorkerMode::Render
+        && capture.capture_mode != CaptureMode::Cpu
+        && args.backend.is_gpu()
+    {
+        let pix_fmt = if capture.transparent {
+            PixelFormat::Bgra8
+        } else {
+            PixelFormat::Nv12
+        };
+        match WinD3D11CaptureBackend::new(args.width, args.height, pix_fmt, args.fps) {
+            Ok(backend) => {
+                let backend = Arc::new(Mutex::new(backend));
+                let ctx = Arc::new(WinCaptureContext {
+                    backend,
+                    shm: shm.clone(),
+                    config: capture.clone(),
+                });
+                install_win_capture_context(Arc::clone(&ctx));
+                win_capture_context = Some(ctx);
+                win_caps = Some(ActiveCaptureCaps {
+                    backend: "win-d3d11".to_string(),
+                    pix_fmt,
+                    frame_bytes: pix_fmt.frame_bytes(args.width, args.height).unwrap_or(0),
+                    begin_frame_active: true,
+                    fallback_reason: None,
+                });
+            }
+            Err(err) => {
+                if capture.capture_mode == CaptureMode::Gpu {
+                    fail_and_exit(&progress, err);
+                } else {
+                    win_caps = Some(ActiveCaptureCaps {
+                        backend: "cpu-onpaint".to_string(),
+                        pix_fmt: PixelFormat::Bgra8,
+                        frame_bytes: (args.width as usize)
+                            .saturating_mul(args.height as usize)
+                            .saturating_mul(4),
+                        begin_frame_active: true,
+                        fallback_reason: Some(err.message),
+                    });
+                }
+            }
+        }
+    }
+
     let mut cef_app = WorkerApp::new(args.backend, args.bridge_mode, Arc::clone(&pump_signal));
     let locales_dir = args.cef_dir.join("locales");
     let log_file = cache_dir.join("cef.log");
@@ -341,10 +399,20 @@ fn main() {
         );
     }
 
+    let shared_texture_enabled = {
+        #[cfg(target_os = "windows")]
+        {
+            win_capture_context.is_some() as i32
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            0
+        }
+    };
     let window_info = WindowInfo {
         windowless_rendering_enabled: 1,
         external_begin_frame_enabled: 1,
-        shared_texture_enabled: 0,
+        shared_texture_enabled,
         ..Default::default()
     };
     let mut browser_settings = BrowserSettings {
@@ -407,15 +475,20 @@ fn main() {
             .next()
             .map(|stepper| stepper.lock().unwrap().capture_backend.name())
             .unwrap_or_else(|| capture.effective_backend_name());
-        let caps = ActiveCaptureCaps {
+        #[allow(unused_mut)]
+        let mut caps = ActiveCaptureCaps {
             backend: backend_name.to_string(),
-            pix_fmt: capture.expected_pixel_format(),
-            frame_bytes: (args.width as usize)
-                .saturating_mul(args.height as usize)
-                .saturating_mul(4),
+            pix_fmt: planned_pixel_format(&capture, args.backend.is_gpu()),
+            frame_bytes: planned_pixel_format(&capture, args.backend.is_gpu())
+                .frame_bytes(args.width, args.height)
+                .unwrap_or(0),
             begin_frame_active: true,
             fallback_reason: capture.fallback_reason(),
         };
+        #[cfg(target_os = "windows")]
+        if let Some(win_caps) = win_caps {
+            caps = win_caps;
+        }
         progress.lock().unwrap().send(&WorkerMessage::WorkerReady {
             tabs: tab_count,
             protocol_version: WORKER_PROTOCOL_VERSION,

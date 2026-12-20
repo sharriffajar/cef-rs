@@ -4,8 +4,8 @@ use cef_rs_core::{ErrorCode, RenderResult, StructuredError};
 use std::path::Path;
 
 pub use cef_rs_core::{
-    ActiveCaptureCaps, AlphaCodec, AlphaMode, BeginFrameMode, CaptureConfig, CaptureMode,
-    PixelFormat,
+    planned_pixel_format, ActiveCaptureCaps, AlphaCodec, AlphaMode, BeginFrameMode, CaptureConfig,
+    CaptureMode, PixelFormat,
 };
 
 fn invalid(message: impl Into<String>, hint: impl Into<String>) -> StructuredError {

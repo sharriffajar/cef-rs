@@ -283,3 +283,14 @@ impl CaptureConfig {
         PixelFormat::Bgra8
     }
 }
+
+/// Planned capture pixel format for a render backend on the current OS. PR 2 Windows GPU capture
+/// uses NV12 for opaque output and BGRA8 for transparent output; other paths remain BGRA8.
+pub fn planned_pixel_format(capture: &CaptureConfig, backend_is_gpu: bool) -> PixelFormat {
+    #[cfg(target_os = "windows")]
+    if backend_is_gpu && capture.capture_mode != CaptureMode::Cpu && !capture.transparent {
+        return PixelFormat::Nv12;
+    }
+    let _ = backend_is_gpu;
+    capture.expected_pixel_format()
+}
