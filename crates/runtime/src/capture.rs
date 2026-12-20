@@ -13,12 +13,14 @@ fn invalid(message: impl Into<String>, hint: impl Into<String>) -> StructuredErr
 }
 
 pub fn validate_capture_mode(capture_mode: CaptureMode) -> RenderResult<()> {
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     if capture_mode == CaptureMode::Gpu {
         return Err(invalid(
-            "--capture-mode gpu is not available in this release; PR 1 only implements the CPU OnPaint capture backend.",
+            "--capture-mode gpu is not supported on this platform (GPU capture backends exist for Linux and Windows only).",
             "Use --capture-mode auto (resolves to CpuOnPaint with fallback_reason) or --capture-mode cpu.",
         ));
     }
+    let _ = capture_mode;
     Ok(())
 }
 
@@ -144,17 +146,24 @@ mod tests {
 
     #[test]
     fn capture_mode_gpu_fails_fast_while_auto_resolves_to_cpu_fallback() {
-        let gpu_err = resolve_capture_config(
+        let gpu_result = resolve_capture_config(
             CaptureMode::Gpu,
             BeginFrameMode::Auto,
             false,
             AlphaCodec::Auto,
             AlphaMode::Straight,
             &PathBuf::from("out.mp4"),
-        )
-        .unwrap_err();
-        assert_eq!(gpu_err.code, ErrorCode::InvalidArguments);
-        assert!(gpu_err.message.contains("gpu"));
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            let gpu_err = gpu_result.unwrap_err();
+            assert_eq!(gpu_err.code, ErrorCode::InvalidArguments);
+            assert!(gpu_err.message.contains("gpu"));
+        }
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            assert_eq!(gpu_result.unwrap().capture_mode, CaptureMode::Gpu);
+        }
 
         let auto = resolve_capture_config(
             CaptureMode::Auto,

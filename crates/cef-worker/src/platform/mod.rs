@@ -11,3 +11,6 @@ pub use unix::{ipc, shm};
 mod windows;
 #[cfg(windows)]
 pub use windows::{ipc, shm};
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) static FD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

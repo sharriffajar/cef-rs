@@ -102,10 +102,11 @@ impl WorkerArgs {
                 false,
             )
         })?;
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         if capture_mode == CaptureMode::Gpu {
             return Err(StructuredError::new(
                 ErrorCode::InvalidArguments,
-                "--capture-mode gpu is not available in PR 1; GPU capture backends are not implemented yet.",
+                "--capture-mode gpu is not supported on this platform.",
                 "Use --capture-mode auto (resolves to CpuOnPaint) or --capture-mode cpu.",
                 false,
             ));

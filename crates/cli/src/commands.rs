@@ -609,9 +609,17 @@ mod capture_cli_tests {
             Commands::Render {
                 capture, output, ..
             } => {
-                let err = capture.resolve(&output).unwrap_err();
-                assert_eq!(err.code, ErrorCode::InvalidArguments);
-                assert!(err.message.contains("--capture-mode gpu"));
+                let res = capture.resolve(&output);
+                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+                {
+                    let err = res.unwrap_err();
+                    assert_eq!(err.code, ErrorCode::InvalidArguments);
+                    assert!(err.message.contains("--capture-mode gpu"));
+                }
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                {
+                    assert_eq!(res.unwrap().capture_mode, CaptureMode::Gpu);
+                }
             }
             _ => panic!("expected render"),
         }
