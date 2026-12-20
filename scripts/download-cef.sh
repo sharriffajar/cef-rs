@@ -158,7 +158,7 @@ download_via_curl() {
   archive="${FALLBACK_TMPDIR}/${CEF_ARCHIVE_NAME}"
   echo "Downloading pinned CEF archive via curl (uses system CA and HTTPS_PROXY):" >&2
   echo "  ${CEF_ARCHIVE_URL}" >&2
-  if ! curl -fL --retry 3 --retry-delay 2 --connect-timeout 30 --proto '=https' --tlsv1.2 \
+  if ! curl -fL -C - --retry 5 --retry-delay 2 --connect-timeout 30 --proto '=https' --tlsv1.2 \
     -o "${archive}" "${CEF_ARCHIVE_URL}"; then
     echo "ERROR: curl failed to download CEF archive" >&2
     return 1

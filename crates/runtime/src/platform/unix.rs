@@ -552,7 +552,7 @@ pub mod process {
     }
 }
 
-pub mod cef_env {
+pub mod cef_platform {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 

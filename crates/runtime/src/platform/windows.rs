@@ -400,7 +400,7 @@ pub mod process {
     }
 }
 
-pub mod cef_env {
+pub mod cef_platform {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -431,24 +431,9 @@ pub mod cef_env {
     }
 
     pub fn gpu_environment() -> (Vec<String>, Vec<String>, String) {
-        let mut devices = Vec::new();
-        if let Ok(output) = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "(Get-CimInstance Win32_VideoController).Name",
-            ])
-            .output()
-        {
-            if output.status.success() {
-                devices = String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
-                    .map(str::to_string)
-                    .collect();
-            }
-        }
+        // Shared cached GPU vendor/name detection (one PowerShell query per process) with the
+        // FFmpeg encoder probing path.
+        let devices = cef_rs_encoder::detect_gpu_vendor_strings().to_vec();
         let has_gpu = !devices.is_empty();
         let mut backends = vec!["cpu-swiftshader".to_string()];
         if has_gpu {

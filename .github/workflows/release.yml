@@ -158,6 +158,29 @@ jobs:
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           generate_release_notes: true
+          body: |
+            ## cef-rs ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+            Cross-platform prebuilt archives for Linux x86_64, Linux ARM64, Windows x86_64, and macOS Apple Silicon.
+
+            - `cef-rs-linux-x86_64.tar.gz`
+            - `cef-rs-linux-arm64.tar.gz`
+            - `cef-rs-windows-x86_64.zip`
+            - `cef-rs-macos-arm64.tar.gz`
+            - `SHA256SUMS.txt`
+
+            See `README.md` → **Installation (Prebuilt Release v0.2.0)** for download, CEF runtime setup, `ffmpeg` setup, and `doctor --json` verification.
+
+            ### Quick Start render (`test-scene.html`)
+
+            ```bash
+            ./cef-rs-renderer render \
+              --allow-file-root "$PWD/js-bridge" \
+              --url "file://$PWD/js-bridge/test-scene.html" \
+              --width 1280 --height 720 --fps 30 --total-frames 60 \
+              --workers 2 --output out/test-scene.mp4 \
+              --progress-format none --overwrite --json
+            ```
           files: |
             dist/cef-rs-linux-x86_64.tar.gz
             dist/cef-rs-linux-arm64.tar.gz
