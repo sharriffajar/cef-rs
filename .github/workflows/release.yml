@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.0-rc.1 or v0.3.0)"
+        description: "Release tag (e.g. v0.3.0-rc.2 or v0.3.0)"
         required: true
-        default: "v0.3.0-rc.1"
+        default: "v0.3.0-rc.2"
 
 permissions:
   contents: write
@@ -170,11 +170,12 @@ jobs:
             - `cef-rs-macos-arm64.tar.gz`
             - `SHA256SUMS.txt`
 
-            ### v0.3.0-rc.1 Highlights
+            ### v0.3.0-rc.2 Highlights
 
-            - **`OnAcceleratedPaint` GPU capture backends across all desktop targets:** Windows (D3D11 + `ID3D11VideoProcessor` BGRA→NV12), Linux (Vulkan DMA-BUF + SPIR-V NV12), and macOS (IOSurface + Metal MSL NV12) with a 3-slot async staging ring and `SendExternalBeginFrame` lockstep.
-            - **`--transparent` alpha-preserving video pipeline:** WebM VP9 `yuva420p`, ProRes 4444, FFV1, and raw RGBA/PNG output, with a straight-alpha un-premultiply LUT (zero dark halos).
-            - **Additive CLI flags with safe fallback:** `--capture-mode`, `--begin-frame-mode`, `--transparent`, `--alpha-codec`, and `--alpha-mode`, with automatic `CpuOnPaint` fallback and structured `--capture-mode gpu` fail-fast behavior.
+            - **Even `H+2` CEF sentinel viewport:** every valid even output height now maps to an even CEF viewport (`H+2`, e.g. 1280×722 / 1920×1082) with the 4×1 opaque sentinel at `(0..4, H)`, fixing the Windows `FrameSinkVideoCapturer` first-frame `Unable to allocate frame` / `FRAME_TIMEOUT` issue.
+            - **Windows GPU flags audit:** D3D11 ANGLE (`--use-gl=angle --use-angle=d3d11`) is paired with `window_info.shared_texture_enabled = 1`, explicit `windowless_frame_rate = 60`, no conflicting GPU/compositing flags, and verbose view-rect/flag diagnostics.
+            - **Resilient `--capture-mode auto` first-frame fallback:** if accelerated capture yields no first frame within the 5 s probe window, the worker is terminated cleanly and the render automatically re-runs with `CpuOnPaint` (`[cef-rs] accelerated capture received no first frame; falling back to cpu-onpaint`); explicit `--capture-mode gpu` remains strict and fails fast.
+            - **Preserved rc.1 features:** `OnAcceleratedPaint` capture backends (Windows D3D11, Linux Vulkan DMA-BUF, macOS IOSurface/Metal), `--transparent` alpha-preserving output (VP9 `yuva420p`, ProRes 4444, FFV1, raw RGBA/PNG), and additive capture CLI flags.
 
             Installation steps remain documented against the latest stable `v0.2.1` in `README.md` until the final `v0.3.0` release.
 

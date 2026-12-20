@@ -524,14 +524,52 @@ fn main() {
     }
 
     let shared_texture_enabled = accelerated_context_present as i32;
+    let external_begin_frame_enabled = 1;
+    let windowless_frame_rate: std::os::raw::c_int = 60;
+    let viewport_height = args.height
+        + match args.bridge_mode {
+            flags::BridgeMode::Required => 2,
+            flags::BridgeMode::None => 0,
+        };
+    let verbose_diag = std::env::var_os("RUST_LOG").is_some()
+        || std::env::var("CEF_RS_VERBOSE")
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "debug"
+                )
+            })
+            .unwrap_or(false);
+    if verbose_diag {
+        let active_flags: Vec<String> = flags::chromium_switches_for_backend(args.backend)
+            .into_iter()
+            .map(|(name, value)| match value {
+                Some(v) => format!("--{name}={v}"),
+                None => format!("--{name}"),
+            })
+            .collect();
+        eprintln!(
+            "[cef-rs-worker] view_rect={}x{} (logical {}x{}, sentinel rows {}) shared_texture_enabled={} external_begin_frame_enabled={} windowless_frame_rate={} backend={} gpu_flags={}",
+            args.width,
+            viewport_height,
+            args.width,
+            args.height,
+            viewport_height.saturating_sub(args.height),
+            shared_texture_enabled,
+            external_begin_frame_enabled,
+            windowless_frame_rate,
+            args.backend.wire_name(),
+            active_flags.join(" ")
+        );
+    }
     let window_info = WindowInfo {
         windowless_rendering_enabled: 1,
-        external_begin_frame_enabled: 1,
+        external_begin_frame_enabled,
         shared_texture_enabled,
         ..Default::default()
     };
     let mut browser_settings = BrowserSettings {
-        windowless_frame_rate: 240,
+        windowless_frame_rate,
         ..Default::default()
     };
     if capture.transparent {

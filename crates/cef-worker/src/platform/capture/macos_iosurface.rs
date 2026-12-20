@@ -235,7 +235,7 @@ impl MacOsIoSurfaceCaptureBackend {
             MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
                 format,
                 self.width as _,
-                (self.height + 1) as _,
+                (self.height + 2) as _,
                 false,
             )
         };

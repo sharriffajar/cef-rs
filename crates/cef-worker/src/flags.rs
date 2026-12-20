@@ -259,3 +259,43 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod gpu_flag_audit_tests {
+    use super::*;
+
+    #[test]
+    fn windows_d3d11_gpu_flags_do_not_block_shared_texture_capture() {
+        let forbidden = [
+            "disable-gpu",
+            "disable-gpu-compositing",
+            "in-process-gpu",
+            "disable-direct-composition",
+            "disable-d3d11",
+        ];
+        for backend in [
+            RenderBackend::CpuSwiftShader,
+            RenderBackend::GpuVulkan,
+            RenderBackend::GpuEgl,
+            RenderBackend::GpuD3d11,
+            RenderBackend::GpuMetal,
+        ] {
+            let switches = chromium_switches_for_backend(backend);
+            for flag in forbidden {
+                assert!(
+                    !switches.iter().any(|(name, _)| *name == flag),
+                    "{backend:?} emitted forbidden flag --{flag}"
+                );
+            }
+        }
+        let d3d11 = chromium_switches_for_backend(RenderBackend::GpuD3d11);
+        assert!(d3d11
+            .iter()
+            .any(|(k, v)| *k == "use-gl" && *v == Some("angle")));
+        assert!(d3d11
+            .iter()
+            .any(|(k, v)| *k == "use-angle" && *v == Some("d3d11")));
+        assert!(d3d11.iter().any(|(k, _)| *k == "ignore-gpu-blocklist"));
+        assert!(d3d11.iter().any(|(k, _)| *k == "enable-gpu-rasterization"));
+    }
+}

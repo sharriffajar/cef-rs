@@ -449,16 +449,17 @@ impl FrameStepper {
         )
     }
 
-    /// Extra OSR rows reserved for the frame-token sentinel. `BridgeMode::None` (`--no-bridge`)
-    /// uses the logical height unchanged.
+    /// Extra OSR rows reserved for the frame-token sentinel. `H + 2` keeps CEF's viewport even for
+    /// every valid even output height so Chromium FrameSinkVideoCapturer/DXGI texture pools are
+    /// always allocated at even dimensions. `BridgeMode::None` (`--no-bridge`) uses logical height.
     pub fn sentinel_rows(&self) -> u32 {
         match self.bridge_mode {
-            BridgeMode::Required => 1,
+            BridgeMode::Required => 2,
             BridgeMode::None => 0,
         }
     }
 
-    /// Viewport height CEF should paint (logical height plus the optional sentinel row).
+    /// Viewport height CEF should paint (logical height plus the optional sentinel rows).
     pub fn paint_height(&self) -> u32 {
         self.height.saturating_add(self.sentinel_rows())
     }
@@ -1017,7 +1018,7 @@ mod tests {
         token_override: Option<u32>,
     ) -> Vec<u8> {
         let logical = (width as usize) * (height as usize) * 4;
-        let mut buffer = vec![0u8; logical + (width as usize) * 4];
+        let mut buffer = vec![0u8; logical + 2 * (width as usize) * 4];
         let token = token_override.unwrap_or_else(|| frame_sentinel_token(frame));
         buffer[logical..logical + 4].copy_from_slice(&sentinel_pixel_bgra(token));
         buffer
@@ -1038,7 +1039,7 @@ mod tests {
             let use_two_phase = run.is_multiple_of(2);
             let mut s = make_render_stepper(run % 4, BridgeMode::Required, 5_000);
 
-            assert_eq!(s.on_paint(4, 5, &stray_paint), StepperAction::None);
+            assert_eq!(s.on_paint(4, 6, &stray_paint), StepperAction::None);
             assert_eq!(s.frame_counter, 0);
 
             if run % 4 < 2 {
@@ -1082,7 +1083,7 @@ mod tests {
                         .1,
                     StepperAction::None
                 );
-                assert_eq!(s.on_paint(4, 5, &stray_paint), StepperAction::None);
+                assert_eq!(s.on_paint(4, 6, &stray_paint), StepperAction::None);
 
                 if use_two_phase {
                     assert_eq!(
@@ -1090,13 +1091,13 @@ mod tests {
                             .1,
                         StepperAction::CommitBeginFrame
                     );
-                    assert_eq!(s.on_paint(4, 5, &stray_paint), StepperAction::None);
+                    assert_eq!(s.on_paint(4, 6, &stray_paint), StepperAction::None);
                     assert_eq!(
                         s.on_console_message(false, &format!("__CEF_FRAME_COMMIT__:{f}"))
                             .1,
                         StepperAction::CommitBeginFrame
                     );
-                    assert_eq!(s.on_paint(4, 5, &stray_paint), StepperAction::None);
+                    assert_eq!(s.on_paint(4, 6, &stray_paint), StepperAction::None);
                 }
 
                 assert_eq!(
@@ -1111,7 +1112,7 @@ mod tests {
                 let stale_frame = if f == 0 { 1 } else { f.wrapping_sub(1) };
                 let stale_token_buf = render_paint_buffer(4, 4, stale_frame, None);
                 assert_eq!(
-                    s.on_paint(4, 5, &stale_token_buf),
+                    s.on_paint(4, 6, &stale_token_buf),
                     StepperAction::TriggerPaint
                 );
                 assert_eq!(s.state, StepperState::AwaitingPaint { frame: f, slot_id });
@@ -1120,7 +1121,7 @@ mod tests {
                 assert_eq!(s.stale_paint_fast_retries, 1);
 
                 let matching_paint = render_paint_buffer(4, 4, f, None);
-                assert_eq!(s.on_paint(4, 5, &matching_paint), StepperAction::None);
+                assert_eq!(s.on_paint(4, 6, &matching_paint), StepperAction::None);
                 assert_eq!(s.state, StepperState::Idle);
                 assert_eq!(s.frame_counter, idx + 1);
                 assert_eq!(s.stale_paint_drops, idx as u64 + 1);
@@ -1201,7 +1202,7 @@ mod tests {
         // Stale paint from the previous frame (token for frame 6 instead of frame 7): dropped,
         // but immediately re-triggers one BeginFrame without waiting for the 1500 ms watchdog.
         let stale = render_paint_buffer(4, 4, 6, None);
-        assert_eq!(s.on_paint(4, 5, &stale), StepperAction::TriggerPaint);
+        assert_eq!(s.on_paint(4, 6, &stale), StepperAction::TriggerPaint);
         assert_eq!(
             s.state,
             StepperState::AwaitingPaint {
@@ -1215,7 +1216,7 @@ mod tests {
 
         // Unpainted/black sentinel pixel decodes to token 0 and must also be dropped.
         let black = render_paint_buffer(4, 4, 7, Some(0));
-        assert_eq!(s.on_paint(4, 5, &black), StepperAction::TriggerPaint);
+        assert_eq!(s.on_paint(4, 6, &black), StepperAction::TriggerPaint);
         assert_eq!(
             s.state,
             StepperState::AwaitingPaint {
@@ -1228,9 +1229,9 @@ mod tests {
         assert_eq!(s.stale_paint_fast_retries, 2);
 
         // Third stale drop still uses the fast path; the fourth is rate-limited back to tick.
-        assert_eq!(s.on_paint(4, 5, &stale), StepperAction::TriggerPaint);
+        assert_eq!(s.on_paint(4, 6, &stale), StepperAction::TriggerPaint);
         assert_eq!(s.stale_paint_fast_retries, 3);
-        assert_eq!(s.on_paint(4, 5, &black), StepperAction::None);
+        assert_eq!(s.on_paint(4, 6, &black), StepperAction::None);
         assert_eq!(
             s.state,
             StepperState::AwaitingPaint {
@@ -1246,7 +1247,7 @@ mod tests {
         let mut matching = render_paint_buffer(4, 4, 7, None);
         matching[0] = 0xAB; // first logical pixel byte
         matching[(4 * 4 * 4) - 1] = 0xCD; // last logical pixel byte (alpha)
-        assert_eq!(s.on_paint(4, 5, &matching), StepperAction::None);
+        assert_eq!(s.on_paint(4, 6, &matching), StepperAction::None);
         assert_eq!(s.state, StepperState::Idle);
         assert_eq!(s.frame_counter, 1);
         assert_eq!(s.stale_paint_drops, 4);
@@ -1267,15 +1268,49 @@ mod tests {
                 StepperAction::TriggerPaint
             );
             let stale = render_paint_buffer(4, 4, frame.wrapping_add(100), None);
-            assert_eq!(s.on_paint(4, 5, &stale), StepperAction::TriggerPaint);
+            assert_eq!(s.on_paint(4, 6, &stale), StepperAction::TriggerPaint);
             assert_eq!(s.stale_paint_fast_retries, 1);
             let matching = render_paint_buffer(4, 4, frame, None);
-            assert_eq!(s.on_paint(4, 5, &matching), StepperAction::None);
+            assert_eq!(s.on_paint(4, 6, &matching), StepperAction::None);
             assert_eq!(s.state, StepperState::Idle);
             assert_eq!(s.stale_paint_fast_retries, 0);
         }
         assert_eq!(s.frame_counter, 2);
         assert_eq!(s.stale_paint_drops, 2);
+    }
+
+    #[test]
+    fn sentinel_viewport_height_is_always_even_h_plus_2() {
+        for h in [360u32, 720, 1080, 1440] {
+            let stepper = FrameStepper::new(
+                0,
+                WorkerMode::Render,
+                BridgeMode::Required,
+                1920,
+                h,
+                30,
+                None,
+                30_000,
+                Vec::new(),
+                Vec::new(),
+                PumpSignal::new(),
+                Arc::new(Mutex::new(ProgressWriter::from_writer(None))),
+                None,
+                None,
+            );
+            assert_eq!(stepper.sentinel_rows(), 2);
+            assert_eq!(stepper.paint_height(), h + 2);
+            assert_eq!(stepper.paint_height() % 2, 0);
+            // Sentinel pixel lives at row H (0..4, H) with alpha=255; row H+1 is unused padding.
+            let mut paint = vec![0u8; 1920 * (h as usize + 2) * 4];
+            let token = frame_sentinel_token(11);
+            let logical = 1920usize * h as usize * 4;
+            paint[logical..logical + 4].copy_from_slice(&sentinel_pixel_bgra(token));
+            assert_eq!(
+                sentinel_token_from_bgra(&paint[logical..logical + 4]),
+                Some(token)
+            );
+        }
     }
 
     /// `--no-bridge` keeps the plain height and accepts unmarked paints without token checks.
@@ -1300,12 +1335,12 @@ mod tests {
         assert_eq!(s.frame_counter, 1);
         assert_eq!(s.stale_paint_drops, 0);
 
-        // Wrong geometry (the sentinel layout) must fail in no-bridge mode.
-        let painted_5_rows = vec![0u8; 4 * 5 * 4];
+        // Wrong geometry (the H+2 sentinel layout) must fail in no-bridge mode.
+        let painted_6_rows = vec![0u8; 4 * 6 * 4];
         let mut bad = make_render_stepper(0, BridgeMode::None, 5_000);
         bad.on_load_end();
         bad.assign_frame(3, 0);
-        assert_eq!(bad.on_paint(4, 5, &painted_5_rows), StepperAction::AbortAll);
+        assert_eq!(bad.on_paint(4, 6, &painted_6_rows), StepperAction::AbortAll);
     }
 
     #[test]

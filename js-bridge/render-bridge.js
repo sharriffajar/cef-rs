@@ -16,7 +16,7 @@
 
   // Bridge mode reserves one extra OSR row for the per-frame token sentinel. Hide that row from
   // responsive scene code while still allowing the fixed sentinel element to target it.
-  const SENTINEL_ROWS = 1;
+  const SENTINEL_ROWS = 2;
   const findPropertyGetter = (obj, prop) => {
     let cur = obj;
     while (cur) {
@@ -79,11 +79,11 @@
     setImportantStyle(frameSentinel, "position", "fixed");
     setImportantStyle(frameSentinel, "left", "0px");
     setImportantStyle(frameSentinel, "top", `${top}px`);
-    setImportantStyle(frameSentinel, "width", "1px");
+    setImportantStyle(frameSentinel, "width", "4px");
     setImportantStyle(frameSentinel, "height", "1px");
     setImportantStyle(frameSentinel, "min-width", "0");
     setImportantStyle(frameSentinel, "min-height", "0");
-    setImportantStyle(frameSentinel, "max-width", "1px");
+    setImportantStyle(frameSentinel, "max-width", "4px");
     setImportantStyle(frameSentinel, "max-height", "1px");
     setImportantStyle(frameSentinel, "padding", "0");
     setImportantStyle(frameSentinel, "margin", "0");
