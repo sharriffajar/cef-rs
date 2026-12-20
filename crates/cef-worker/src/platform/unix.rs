@@ -355,6 +355,7 @@ pub mod ipc {
     pub struct WorkerChannels {
         pub progress_writer: Box<dyn Write + Send>,
         pub cmd_reader: Option<Box<dyn BufRead + Send>>,
+        pub shutdown: Option<Box<dyn FnOnce() + Send>>,
     }
 
     pub fn set_cloexec_fd(fd: Option<i32>) {
@@ -394,6 +395,7 @@ pub mod ipc {
         Ok(WorkerChannels {
             progress_writer,
             cmd_reader,
+            shutdown: None,
         })
     }
 }

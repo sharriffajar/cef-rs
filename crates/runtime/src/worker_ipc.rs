@@ -1,6 +1,6 @@
 use crate::platform;
 use cef_rs_core::{ErrorCode, RenderResult, StructuredError, WorkerCommand, WorkerMessage};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -88,7 +88,7 @@ impl WorkerProcess {
         drop(self.cmd_writer.take());
     }
 
-    pub fn read_messages<F>(&mut self, mut on_message: F) -> RenderResult<()>
+    pub fn read_messages<F>(&mut self, on_message: F) -> RenderResult<()>
     where
         F: FnMut(WorkerMessage),
     {
@@ -100,30 +100,30 @@ impl WorkerProcess {
                 false,
             )
         })?;
-        let mut line = String::new();
-        let mut line_no: u64 = 0;
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => return Ok(()),
-                Ok(_) => {
-                    line_no += 1;
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        let msg = parse_worker_message_line(trimmed, line_no)?;
-                        on_message(msg);
-                    }
-                }
-                Err(err) => {
-                    return Err(StructuredError::new(
-                        ErrorCode::InternalError,
-                        format!("Failed reading worker IPC stream: {err}"),
-                        "Retry the render; worker IPC channel closed unexpectedly.",
-                        true,
-                    ));
-                }
-            }
-        }
+        read_message_stream(reader, on_message, || false)
+    }
+
+    /// Reads progress messages like `read_messages`, but once `allow_clean_termination()`
+    /// becomes true (for example after all requested preview frames were delivered), a Windows
+    /// loopback TCP reset/EOF during worker teardown is treated as a clean end-of-stream.
+    pub fn read_messages_until_teardown<F, P>(
+        &mut self,
+        on_message: F,
+        allow_clean_termination: P,
+    ) -> RenderResult<()>
+    where
+        F: FnMut(WorkerMessage),
+        P: FnMut() -> bool,
+    {
+        let reader = self.reader.as_mut().ok_or_else(|| {
+            StructuredError::new(
+                ErrorCode::InternalError,
+                "Worker progress reader was already taken.",
+                "Internal IPC state error.",
+                false,
+            )
+        })?;
+        read_message_stream(reader, on_message, allow_clean_termination)
     }
 
     pub fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
@@ -180,6 +180,59 @@ impl Drop for WorkerProcess {
     fn drop(&mut self) {
         if !self.reaped {
             self.terminate_and_reap();
+        }
+    }
+}
+
+/// Returns true for transport close errors that are expected when a worker exits/tears down:
+/// Windows loopback TCP can surface `WSAECONNRESET` (`os error 10054`, `ConnectionReset`)
+/// instead of a clean Unix-pipe EOF, alongside `BrokenPipe` and `UnexpectedEof`.
+pub(crate) fn is_clean_teardown_ipc_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::ConnectionReset | ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof
+    )
+}
+
+fn worker_ipc_read_error(err: io::Error) -> StructuredError {
+    StructuredError::new(
+        ErrorCode::InternalError,
+        format!("Failed reading worker IPC stream: {err}"),
+        "Retry the render; worker IPC channel closed unexpectedly.",
+        true,
+    )
+}
+
+fn read_message_stream<R, F, P>(
+    reader: &mut R,
+    mut on_message: F,
+    mut allow_clean_termination: P,
+) -> RenderResult<()>
+where
+    R: BufRead,
+    F: FnMut(WorkerMessage),
+    P: FnMut() -> bool,
+{
+    let mut line = String::new();
+    let mut line_no: u64 = 0;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {
+                line_no += 1;
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    let msg = parse_worker_message_line(trimmed, line_no)?;
+                    on_message(msg);
+                }
+            }
+            Err(err) => {
+                if is_clean_teardown_ipc_error(&err) && allow_clean_termination() {
+                    return Ok(());
+                }
+                return Err(worker_ipc_read_error(err));
+            }
         }
     }
 }
@@ -358,6 +411,159 @@ mod tests {
         let garbage = parse_worker_message_line("not-json", 9).unwrap_err();
         assert_eq!(garbage.code, ErrorCode::InternalError);
         assert!(garbage.message.contains("line 9"));
+    }
+
+    struct ResetAfterReader {
+        data: io::Cursor<Vec<u8>>,
+        pending_reset: Option<io::Error>,
+    }
+
+    impl ResetAfterReader {
+        fn new(data: impl Into<Vec<u8>>, pending_reset: io::Error) -> Self {
+            Self {
+                data: io::Cursor::new(data.into()),
+                pending_reset: Some(pending_reset),
+            }
+        }
+    }
+
+    impl io::Read for ResetAfterReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let read = self.data.read(buf)?;
+            if read > 0 {
+                return Ok(read);
+            }
+            match self.pending_reset.take() {
+                Some(err) => Err(err),
+                None => Ok(0),
+            }
+        }
+    }
+
+    fn simulated_wsa_econnreset() -> io::Error {
+        #[cfg(windows)]
+        {
+            // WSAECONNRESET (os error 10054) maps to ErrorKind::ConnectionReset on Windows.
+            io::Error::from_raw_os_error(10054)
+        }
+        #[cfg(not(windows))]
+        {
+            io::Error::new(
+                ErrorKind::ConnectionReset,
+                "simulated WSAECONNRESET (os error 10054)",
+            )
+        }
+    }
+
+    fn preview_written_line(frame: u32) -> String {
+        let msg = WorkerMessage::PreviewWritten {
+            tab_id: 0,
+            frame,
+            path: PathBuf::from(format!("out/frame-{frame}.png")),
+        };
+        format!("{}\n", serde_json::to_string(&msg).unwrap())
+    }
+
+    #[test]
+    fn clean_teardown_ipc_error_matches_reset_broken_pipe_and_unexpected_eof() {
+        assert!(is_clean_teardown_ipc_error(&simulated_wsa_econnreset()));
+        assert!(is_clean_teardown_ipc_error(&io::Error::new(
+            ErrorKind::BrokenPipe,
+            "broken pipe"
+        )));
+        assert!(is_clean_teardown_ipc_error(&io::Error::new(
+            ErrorKind::UnexpectedEof,
+            "eof"
+        )));
+        assert!(!is_clean_teardown_ipc_error(&io::Error::new(
+            ErrorKind::PermissionDenied,
+            "denied"
+        )));
+    }
+
+    #[test]
+    fn connection_reset_after_requested_preview_frame_is_clean_teardown() {
+        use std::cell::Cell;
+
+        let completed = format!(
+            "{}\n",
+            serde_json::to_string(&WorkerMessage::Completed {
+                total_frames: 1,
+                elapsed_ms: 25,
+            })
+            .unwrap()
+        );
+        for (payload, expect_completed) in [
+            (preview_written_line(0), false),
+            (format!("{}{completed}", preview_written_line(0)), true),
+        ] {
+            let mut reader = BufReader::new(ResetAfterReader::new(
+                payload.into_bytes(),
+                simulated_wsa_econnreset(),
+            ));
+            let written = Cell::new(0usize);
+            let completed_seen = Cell::new(false);
+            let res = read_message_stream(
+                &mut reader,
+                |msg| match msg {
+                    WorkerMessage::PreviewWritten { .. } => written.set(written.get() + 1),
+                    WorkerMessage::Completed { .. } => completed_seen.set(true),
+                    _ => {}
+                },
+                || written.get() >= 1,
+            );
+            assert!(
+                res.is_ok(),
+                "post-frame reset must be clean teardown: {res:?}"
+            );
+            assert_eq!(written.get(), 1);
+            assert_eq!(completed_seen.get(), expect_completed);
+        }
+    }
+
+    #[test]
+    fn connection_reset_before_requested_preview_frames_is_real_error() {
+        use std::cell::Cell;
+
+        // Reset before any requested frame arrived (1-frame render-frame job).
+        let mut reader = BufReader::new(ResetAfterReader::new(
+            Vec::new(),
+            simulated_wsa_econnreset(),
+        ));
+        let written = Cell::new(0usize);
+        let err = read_message_stream(
+            &mut reader,
+            |msg| {
+                if matches!(msg, WorkerMessage::PreviewWritten { .. }) {
+                    written.set(written.get() + 1);
+                }
+            },
+            || written.get() >= 1,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InternalError);
+        assert!(err.message.contains("Failed reading worker IPC stream"));
+        assert!(err.retryable);
+
+        // Reset after only 1 of 2 requested frames: must still be a real error.
+        let first_only = preview_written_line(0);
+        let mut reader = BufReader::new(ResetAfterReader::new(
+            first_only.into_bytes(),
+            simulated_wsa_econnreset(),
+        ));
+        let written = Cell::new(0usize);
+        let err = read_message_stream(
+            &mut reader,
+            |msg| {
+                if matches!(msg, WorkerMessage::PreviewWritten { .. }) {
+                    written.set(written.get() + 1);
+                }
+            },
+            || written.get() >= 2,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InternalError);
+        assert!(err.message.contains("Failed reading worker IPC stream"));
     }
 
     #[test]

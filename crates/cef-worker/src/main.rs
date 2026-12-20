@@ -33,7 +33,10 @@ const PUMP_SCHEDULED_MAX_WAIT: Duration = Duration::from_millis(4);
 
 fn fail_and_exit(progress: &Arc<Mutex<ProgressWriter>>, err: StructuredError) -> ! {
     let code = err.exit_code as i32;
-    progress.lock().unwrap().send(&WorkerMessage::Error(err));
+    let mut guard = progress.lock().unwrap();
+    guard.send(&WorkerMessage::Error(err));
+    guard.shutdown();
+    drop(guard);
     std::process::exit(code);
 }
 
@@ -168,10 +171,12 @@ fn main() {
     let platform::ipc::WorkerChannels {
         progress_writer,
         cmd_reader,
+        shutdown: ipc_shutdown,
     } = channels;
-    let progress = Arc::new(Mutex::new(ProgressWriter::from_writer(Some(
-        progress_writer,
-    ))));
+    let progress = Arc::new(Mutex::new(ProgressWriter::from_writer_with_shutdown(
+        Some(progress_writer),
+        ipc_shutdown,
+    )));
     let url = require_arg(
         args.url.clone(),
         "--url",
@@ -516,5 +521,8 @@ fn main() {
             })
         })
         .unwrap_or(0);
+    // Flush the progress/IPC writer and shut down the Windows TCP socket cleanly (FIN, not RST)
+    // before std::process::exit skips normal destructors.
+    progress.lock().unwrap().shutdown();
     std::process::exit(exit_code);
 }
