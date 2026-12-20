@@ -83,20 +83,16 @@ Invoke-WebRequest -Uri "https://github.com/sharriffajar/cef-rs/releases/download
 Expand-Archive -Path "cef-rs-windows-x86_64.zip" -DestinationPath "cef-rs-v0.2.0" -Force
 cd cef-rs-v0.2.0
 
-# 3. Download CEF (windows64) into .\cef-runtime
+# 3. Download CEF (windows64) into .\cef-runtime (auto-detected; no CEF_PATH required)
 .\scripts\download-cef.ps1
 
-# 4. Point CEF_PATH at the runtime and add it to PATH
-$env:CEF_PATH = (Resolve-Path ".\cef-runtime").Path
-$env:Path = "$env:CEF_PATH;$env:Path"
-
-# 5. Verify the environment
+# 4. Verify the environment
 .\cef-rs-renderer.exe doctor --json
 ```
 
 Notes:
-- If you prefer not to modify `PATH`, set `CEF_PATH` to the directory containing `libcef.dll` (for example `.\cef-runtime`) or place `libcef.dll` and the CEF resources next to `cef-rs-worker.exe`.
-- `doctor --json` runs 256x256 active hardware probes and auto-detects `h264_amf`, `h264_nvenc`, or `h264_qsv` when available, otherwise falls back cleanly to `libx264`. Rendering supports ANGLE D3D11 (`gpu-d3d11`), Vulkan (`gpu-vulkan`), and SwiftShader (`cpu-swiftshader`).
+- `cef-rs-renderer` auto-detects `<exe_dir>\cef-runtime` and `.\cef-runtime` before falling back to `<exe_dir>`, `.cef\windows64`, `--cef-dir`, or `CEF_PATH`. If you keep the CEF runtime somewhere else, set `$env:CEF_PATH` (for example `$env:CEF_PATH = (Resolve-Path ".\cef-runtime").Path`), add that directory to `PATH`, or place `libcef.dll` and the CEF resources next to `cef-rs-worker.exe`.
+- `doctor --json` runs vendor-prioritized 256x256 active hardware probes (AMD/Radeon → `h264_amf` first, NVIDIA → `h264_nvenc` first, Intel → `h264_qsv` first) and reports `has_nvenc: true` only when NVENC is actually verified, otherwise falls back cleanly to `libx264`. Rendering supports ANGLE D3D11 (`gpu-d3d11`), Vulkan (`gpu-vulkan`), and SwiftShader (`cpu-swiftshader`).
 
 ### macOS (Apple Silicon / ARM64)
 
@@ -176,6 +172,7 @@ cargo test --release -p cef-rs-worker
 | macOS Apple Silicon (`aarch64-apple-darwin`) | `macos-latest` | `cef-rs-macos-arm64.tar.gz` | `./scripts/download-cef.sh` (auto-detects `.cef/macosarm64`) | `Chromium Embedded Framework.framework`; `gpu-metal` (ANGLE Metal), `cpu-swiftshader` |
 
 - `scripts/download-cef.sh` auto-detects Linux x86_64, Linux ARM64, and macOS arm64, downloads the pinned Spotify CEF build, and flattens `Release/` + `Resources/` into the target directory. On Windows, `scripts/download-cef.ps1` downloads the pinned `windows64` build, flattens it into `cef-runtime/` (or `-TargetDir`), and prints the exact `CEF_PATH` / `PATH` setup.
+- **Zero-config CEF discovery:** when neither `--cef-dir` nor `CEF_PATH` is set, both `doctor --json` and `render` use one shared resolver that checks `<exe_dir>/cef-runtime`, `./cef-runtime`, `<exe_dir>` itself, `./.cef/<platform>`, and `<exe_dir>/.cef/<platform>` before returning `CEF_NOT_FOUND`.
 - The Windows release zip contains `cef-rs-renderer.exe`, `cef-rs-worker.exe`, `js-bridge/`, `scripts/download-cef.ps1`, `assets/icon.svg`, `README.md`, and `LICENSE`.
 - Platform wiring: Linux keeps `memfd_create` + `--shm-fd` and `PR_SET_CHILD_SUBREAPER` / `PR_SET_PDEATHSIG=SIGKILL`; macOS uses POSIX `shm_open` + `--shm-name`, process groups, and clean IPC-EOF worker exit; Windows uses Win32 file mappings (`Local\cefrs_<pid>_<id>` + `--shm-name`), loopback TCP worker IPC with a per-worker hex handshake token (`--ipc-addr` + `--ipc-token`), and Win32 Job Objects with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` to tear down the worker and Chromium child tree.
 - Worker resolution uses `std::env::consts::EXE_SUFFIX` (`cef-rs-worker.exe` on Windows, `cef-rs-worker` on Unix). Hardware H.264 probes remain 256x256 active encodes: `h264_nvenc`/`h264_vaapi`/`h264_qsv` on Linux, `h264_amf`/`h264_nvenc`/`h264_qsv` on Windows, and `h264_videotoolbox` on macOS.
@@ -271,13 +268,19 @@ If `doctor --json` lists `/dev/dri/renderD*` or `/dev/nvidia*` in `gpu_devices`,
    ./cef-rs-renderer doctor --cef-dir "$CEF_PATH" --json
    # If gpu_devices contains /dev/dxg, --backend gpu-vulkan is recommended.
    # If /dev/dri/renderD128 is present, --backend gpu-egl is also available.
-   ./cef-rs-renderer render ... --backend gpu-vulkan --cef-dir "$CEF_PATH"
+   ./cef-rs-renderer render \
+     --allow-file-root "$PWD/js-bridge" \
+     --url "file://$PWD/js-bridge/test-scene.html" \
+     --width 1920 --height 1080 --fps 30 --total-frames 120 \
+     --workers 2 --backend gpu-vulkan \
+     --output /tmp/gpu.mp4 --cef-dir "$CEF_PATH" \
+     --overwrite --json
    ```
-4. Hardware H.264 in WSL follows the Linux order (`h264_nvenc` → `h264_vaapi` → `h264_qsv` → `libx264`). Ensure the WSL `ffmpeg` build includes the relevant encoder; if the active probe fails, rendering continues automatically with `libx264`.
+4. Hardware H.264 in WSL follows the vendor-prioritized Linux order (NVIDIA → `h264_nvenc` first, AMD/Radeon → `h264_vaapi` first, Intel → `h264_qsv` first, then remaining encoders and `libx264`). Ensure the WSL `ffmpeg` build includes the relevant encoder; if the active probe fails, rendering continues automatically with `libx264`.
 
 ### Native Windows / macOS
 
-The FFmpeg encoder command planner covers `h264_amf`/`h264_qsv`/`h264_nvenc` (Windows) and `h264_videotoolbox` (macOS). The current IPC, shared-memory, and process-supervision layer remains Unix/Linux-specific; native `.exe`/`.app` IPC porting is not part of this release.
+Native Windows x86_64 and macOS Apple Silicon are supported in `v0.2.0` with platform-native shared memory, IPC, process supervision, and CEF loading (see [Cross-Platform Support & Setup](#cross-platform-support--setup)). On Windows, `doctor --json` auto-detects `h264_amf`/`h264_nvenc`/`h264_qsv` (vendor-prioritized by detected GPU strings) and rendering supports `--backend gpu-d3d11`, `--backend gpu-vulkan`, and SwiftShader. On macOS, `doctor --json` probes `h264_videotoolbox` and rendering supports `--backend gpu-metal` or SwiftShader.
 
 ## Benchmarks
 

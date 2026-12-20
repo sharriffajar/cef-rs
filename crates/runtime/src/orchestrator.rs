@@ -108,7 +108,7 @@ fn resolve_worker_and_cef(ctx: &RuntimeContext) -> RenderResult<(PathBuf, PathBu
         StructuredError::new(
             ErrorCode::CefNotFound,
             "CEF binary directory was not found.",
-            "Pass --cef-dir <path> or export CEF_PATH after running scripts/download-cef.sh.",
+            "Pass --cef-dir <path>, export CEF_PATH, or place the CEF runtime in ./cef-runtime (or next to cef-rs-renderer).",
             false,
         )
     })?;

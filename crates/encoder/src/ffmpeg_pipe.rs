@@ -132,21 +132,148 @@ fn current_encoder_os() -> EncoderOs {
     }
 }
 
-pub fn candidate_hw_encoders(preference: HwEncoderPreference) -> Vec<HwEncoder> {
+/// Reorders the platform encoder candidates so encoders matching the detected GPU vendor are
+/// probed first. Vendor strings are matched case-insensitively (`AMD`/`Radeon`, `NVIDIA`, `Intel`).
+pub fn prioritized_hw_encoders_for_os_and_gpus(
+    os: EncoderOs,
+    gpu_strings: &[String],
+) -> Vec<HwEncoder> {
+    let defaults = encoder_priority_for_os(os);
+    let contains = |needles: &[&str]| {
+        gpu_strings.iter().any(|gpu| {
+            let upper = gpu.to_ascii_uppercase();
+            needles.iter().any(|needle| upper.contains(needle))
+        })
+    };
+    let has_nvidia = contains(&["NVIDIA"]);
+    let has_amd = contains(&["AMD", "RADEON"]);
+    let has_intel = contains(&["INTEL"]);
+
+    let mut preferred: Vec<HwEncoder> = Vec::with_capacity(defaults.len());
+    let mut push_if_supported = |encoder: HwEncoder, supported: bool| {
+        if supported && defaults.contains(&encoder) && !preferred.contains(&encoder) {
+            preferred.push(encoder);
+        }
+    };
+    match os {
+        EncoderOs::Windows => {
+            push_if_supported(HwEncoder::Nvenc, has_nvidia);
+            push_if_supported(HwEncoder::Amf, has_amd);
+            push_if_supported(HwEncoder::Qsv, has_intel);
+        }
+        EncoderOs::Linux => {
+            push_if_supported(HwEncoder::Nvenc, has_nvidia);
+            push_if_supported(HwEncoder::Vaapi, has_amd);
+            push_if_supported(HwEncoder::Qsv, has_intel);
+        }
+        EncoderOs::MacOs | EncoderOs::Other => {}
+    }
+    for encoder in defaults {
+        if !preferred.contains(encoder) {
+            preferred.push(*encoder);
+        }
+    }
+    preferred
+}
+
+pub fn candidate_hw_encoders_for_gpu_strings(
+    os: EncoderOs,
+    preference: HwEncoderPreference,
+    gpu_strings: &[String],
+) -> Vec<HwEncoder> {
     match preference {
-        HwEncoderPreference::Auto => encoder_priority_for_os(current_encoder_os()).to_vec(),
+        HwEncoderPreference::Auto => prioritized_hw_encoders_for_os_and_gpus(os, gpu_strings),
         HwEncoderPreference::Off => Vec::new(),
         HwEncoderPreference::Explicit(encoder) => vec![encoder],
     }
 }
 
-fn select_hw_encoder_with<F>(preference: HwEncoderPreference, mut probe: F) -> Option<HwEncoder>
+pub fn candidate_hw_encoders(preference: HwEncoderPreference) -> Vec<HwEncoder> {
+    candidate_hw_encoders_for_gpu_strings(current_encoder_os(), preference, &[])
+}
+
+fn detect_gpu_vendor_strings_uncached() -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let output = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "(Get-CimInstance Win32_VideoController).Name",
+            ])
+            .output();
+        if let Ok(output) = output {
+            if output.status.success() {
+                return String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+        }
+        Vec::new()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec!["Apple Silicon GPU (Metal)".to_string()]
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut strings: Vec<String> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+            for entry in entries.flatten() {
+                let path = entry.path().join("device/vendor");
+                let Ok(vendor) = std::fs::read_to_string(path) else {
+                    continue;
+                };
+                let vendor = vendor.trim().to_ascii_lowercase();
+                let label = match vendor.as_str() {
+                    "0x1002" => "AMD Radeon",
+                    "0x10de" => "NVIDIA",
+                    "0x8086" => "Intel",
+                    _ => continue,
+                };
+                if !strings.iter().any(|existing| existing == label) {
+                    strings.push(label.to_string());
+                }
+            }
+        }
+        if Path::new("/dev/nvidia0").exists() && !strings.iter().any(|s| s == "NVIDIA") {
+            strings.push("NVIDIA".to_string());
+        }
+        strings
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Detected GPU vendor/name strings for this host, cached once per process. On Windows this uses
+/// `Win32_VideoController` via PowerShell (e.g. `AMD Radeon 610M`), on macOS it reports the Apple
+/// Silicon Metal GPU, and on Linux it maps DRM PCI vendor IDs plus `/dev/nvidia0`.
+pub fn detect_gpu_vendor_strings() -> &'static [String] {
+    static GPU_VENDOR_STRINGS: OnceLock<Vec<String>> = OnceLock::new();
+    GPU_VENDOR_STRINGS.get_or_init(detect_gpu_vendor_strings_uncached)
+}
+
+fn select_hw_encoder_with_candidates<F>(
+    candidates: Vec<HwEncoder>,
+    mut probe: F,
+) -> Option<HwEncoder>
 where
     F: FnMut(HwEncoder) -> bool,
 {
-    candidate_hw_encoders(preference)
-        .into_iter()
-        .find(|&encoder| probe(encoder))
+    candidates.into_iter().find(|&encoder| probe(encoder))
+}
+
+#[cfg(test)]
+fn select_hw_encoder_with<F>(preference: HwEncoderPreference, probe: F) -> Option<HwEncoder>
+where
+    F: FnMut(HwEncoder) -> bool,
+{
+    select_hw_encoder_with_candidates(candidate_hw_encoders(preference), probe)
 }
 
 /// Returns true when any Linux/WSL2 GPU device node exists under `dev_root`:
@@ -323,7 +450,11 @@ fn probe_encoder_actively(encoder: HwEncoder, vaapi_device: Option<&Path>) -> bo
 
 fn detect_hw_encoder_uncached() -> Option<HwEncoder> {
     let preference = configured_hw_encoder_preference();
-    let candidates = candidate_hw_encoders(preference);
+    let candidates = candidate_hw_encoders_for_gpu_strings(
+        current_encoder_os(),
+        preference,
+        detect_gpu_vendor_strings(),
+    );
     if candidates.is_empty() {
         return None;
     }
@@ -337,10 +468,25 @@ fn detect_hw_encoder_uncached() -> Option<HwEncoder> {
         return None;
     }
     let vaapi_device = detect_vaapi_device();
-    select_hw_encoder_with(preference, |encoder| {
+    select_hw_encoder_with_candidates(candidates, |encoder| {
         encoder_is_listed(&listing, encoder)
             && probe_encoder_actively(encoder, vaapi_device.as_deref())
     })
+}
+
+/// Independently verifies one hardware encoder via FFmpeg's encoder listing plus the active
+/// 256x256 encode probe, without touching the cached process-wide auto-detection result.
+pub fn probe_hw_encoder(encoder: HwEncoder) -> bool {
+    let listing = ffmpeg_encoder_listing();
+    if listing.is_empty() || !encoder_is_listed(&listing, encoder) {
+        return false;
+    }
+    let vaapi_device = if encoder == HwEncoder::Vaapi {
+        detect_vaapi_device()
+    } else {
+        None
+    };
+    probe_encoder_actively(encoder, vaapi_device.as_deref())
 }
 
 /// Active-probed hardware encoder for this process (cached in a `OnceLock`), or `None` for
@@ -989,6 +1135,111 @@ mod tests {
         });
         assert_eq!(off, None);
         assert!(probed.is_empty(), "off must not probe any encoder");
+    }
+
+    #[test]
+    fn vendor_prioritized_encoder_order_puts_matching_vendor_first() {
+        let amd = vec![
+            "AMD Radeon(TM) Graphics".to_string(),
+            "AMD Radeon 610M".to_string(),
+        ];
+        let nvidia = vec!["NVIDIA GeForce RTX 4060 Laptop GPU".to_string()];
+        let intel = vec!["Intel(R) UHD Graphics".to_string()];
+        let basic = vec!["Microsoft Basic Render Driver".to_string()];
+
+        assert_eq!(
+            prioritized_hw_encoders_for_os_and_gpus(EncoderOs::Windows, &amd),
+            vec![HwEncoder::Amf, HwEncoder::Nvenc, HwEncoder::Qsv]
+        );
+        assert_eq!(
+            prioritized_hw_encoders_for_os_and_gpus(EncoderOs::Windows, &nvidia),
+            vec![HwEncoder::Nvenc, HwEncoder::Amf, HwEncoder::Qsv]
+        );
+        assert_eq!(
+            prioritized_hw_encoders_for_os_and_gpus(EncoderOs::Windows, &intel),
+            vec![HwEncoder::Qsv, HwEncoder::Nvenc, HwEncoder::Amf]
+        );
+        assert_eq!(
+            prioritized_hw_encoders_for_os_and_gpus(EncoderOs::Windows, &basic),
+            vec![HwEncoder::Nvenc, HwEncoder::Amf, HwEncoder::Qsv]
+        );
+        assert_eq!(
+            prioritized_hw_encoders_for_os_and_gpus(EncoderOs::MacOs, &[]),
+            vec![HwEncoder::VideoToolbox]
+        );
+        assert_eq!(
+            prioritized_hw_encoders_for_os_and_gpus(EncoderOs::MacOs, &["Apple M2".to_string()]),
+            vec![HwEncoder::VideoToolbox]
+        );
+        assert_eq!(
+            prioritized_hw_encoders_for_os_and_gpus(EncoderOs::Linux, &amd),
+            vec![HwEncoder::Vaapi, HwEncoder::Nvenc, HwEncoder::Qsv]
+        );
+        assert_eq!(
+            prioritized_hw_encoders_for_os_and_gpus(EncoderOs::Linux, &intel),
+            vec![HwEncoder::Qsv, HwEncoder::Nvenc, HwEncoder::Vaapi]
+        );
+    }
+
+    #[test]
+    fn vendor_priority_respects_explicit_override_and_off() {
+        let amd = vec!["AMD Radeon 610M".to_string()];
+        assert_eq!(
+            candidate_hw_encoders_for_gpu_strings(
+                EncoderOs::Windows,
+                HwEncoderPreference::Auto,
+                &amd
+            ),
+            vec![HwEncoder::Amf, HwEncoder::Nvenc, HwEncoder::Qsv]
+        );
+        assert_eq!(
+            candidate_hw_encoders_for_gpu_strings(
+                EncoderOs::Windows,
+                HwEncoderPreference::Explicit(HwEncoder::Qsv),
+                &amd
+            ),
+            vec![HwEncoder::Qsv]
+        );
+        assert!(candidate_hw_encoders_for_gpu_strings(
+            EncoderOs::Windows,
+            HwEncoderPreference::Off,
+            &amd
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn vendor_probe_order_stops_at_first_passing_encoder() {
+        let amd = vec!["AMD Radeon 610M".to_string()];
+        let candidates = candidate_hw_encoders_for_gpu_strings(
+            EncoderOs::Windows,
+            HwEncoderPreference::Auto,
+            &amd,
+        );
+        let mut probed = Vec::new();
+        let picked = select_hw_encoder_with_candidates(candidates, |encoder| {
+            probed.push(encoder);
+            encoder == HwEncoder::Amf
+        });
+        assert_eq!(picked, Some(HwEncoder::Amf));
+        assert_eq!(
+            probed,
+            vec![HwEncoder::Amf],
+            "AMD host must probe AMF first and stop immediately after success"
+        );
+
+        let candidates = candidate_hw_encoders_for_gpu_strings(
+            EncoderOs::Windows,
+            HwEncoderPreference::Auto,
+            &amd,
+        );
+        let mut probed = Vec::new();
+        let picked = select_hw_encoder_with_candidates(candidates, |encoder| {
+            probed.push(encoder);
+            encoder == HwEncoder::Nvenc
+        });
+        assert_eq!(picked, Some(HwEncoder::Nvenc));
+        assert_eq!(probed, vec![HwEncoder::Amf, HwEncoder::Nvenc]);
     }
 
     #[test]

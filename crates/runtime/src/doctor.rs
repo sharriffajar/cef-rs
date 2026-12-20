@@ -1,6 +1,6 @@
 use crate::platform;
 use cef_rs_core::{ErrorCode, StructuredError};
-use cef_rs_encoder::detected_hw_encoder_name;
+use cef_rs_encoder::{detected_hw_encoder_name, probe_hw_encoder, HwEncoder};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,6 +12,9 @@ pub struct DoctorReport {
     pub cef_worker_path: Option<PathBuf>,
     pub ffmpeg_version: Option<String>,
     pub has_libx264: bool,
+    /// True only when FFmpeg lists `h264_nvenc` and NVENC is actually verified: either
+    /// `detected_hw_encoder == "h264_nvenc"`, or an NVIDIA device is present and the active
+    /// 256x256 probe passes. FFmpeg's compile-time encoder listing alone is not sufficient.
     pub has_nvenc: bool,
     pub cpu_cores: usize,
     pub missing_shared_libs: Vec<String>,
@@ -28,18 +31,8 @@ pub struct DoctorReport {
     pub recommended_backend: String,
 }
 
-pub fn resolve_cef_dir(explicit: Option<&Path>) -> Option<PathBuf> {
-    if let Some(dir) = explicit {
-        return Some(dir.to_path_buf());
-    }
-    if let Ok(env_path) = std::env::var("CEF_PATH") {
-        if !env_path.trim().is_empty() {
-            return Some(PathBuf::from(env_path));
-        }
-    }
-    let default_local = platform::cef_env::default_cef_dir();
-    default_local.is_dir().then_some(default_local)
-}
+// `doctor --json` and render orchestration share this exact resolution helper.
+pub use crate::platform::cef_env::resolve_cef_dir;
 
 pub fn locate_worker_binary() -> Option<PathBuf> {
     let binary = platform::cef_env::worker_binary_name();
@@ -65,7 +58,7 @@ pub fn run_doctor(explicit_cef_dir: Option<&Path>) -> (DoctorReport, Option<Stru
     let cef_dir = resolve_cef_dir(explicit_cef_dir);
 
     let (
-        (ffmpeg_version, has_libx264, has_nvenc),
+        (ffmpeg_version, has_libx264, ffmpeg_lists_nvenc),
         (missing_shared_libs, cef_version),
         (gpu_devices, backends, recommended_backend),
         detected_hw_encoder,
@@ -87,6 +80,13 @@ pub fn run_doctor(explicit_cef_dir: Option<&Path>) -> (DoctorReport, Option<Stru
             hw.join().unwrap_or(None),
         )
     });
+
+    let has_nvenc = compute_has_nvenc(
+        ffmpeg_lists_nvenc,
+        detected_hw_encoder.as_deref(),
+        has_nvidia_gpu(&gpu_devices),
+        || probe_hw_encoder(HwEncoder::Nvenc),
+    );
 
     let report = DoctorReport {
         cef_version: cef_version.clone(),
@@ -131,11 +131,41 @@ pub fn run_doctor(explicit_cef_dir: Option<&Path>) -> (DoctorReport, Option<Stru
         return (report, Some(StructuredError::new(
             ErrorCode::CefNotFound,
             "CEF binaries or cef-rs-worker binary could not be verified.",
-            "Run the platform CEF download script, export CEF_PATH, build `cargo build -p cef-rs-worker`, and pass `--cef-dir`.",
+            "Run the platform CEF download script (creates `cef-runtime` or `.cef/<platform>`), or pass `--cef-dir` / set `CEF_PATH`.",
             false,
         )));
     }
     (report, None)
+}
+
+/// True when GPU device names (Windows `Win32_VideoController` names) or Linux device nodes
+/// (`/dev/nvidia0`, `/dev/nvidiactl`) verify an NVIDIA GPU is present on this host.
+fn has_nvidia_gpu(gpu_devices: &[String]) -> bool {
+    gpu_devices.iter().any(|device| {
+        let lower = device.to_ascii_lowercase();
+        lower.contains("nvidia")
+    })
+}
+
+/// `has_nvenc` reports real NVENC availability, never just FFmpeg's compile-time encoder listing:
+/// FFmpeg must list `h264_nvenc`, and either auto-detection already selected `h264_nvenc`, or a
+/// verified NVIDIA device is present and the active 256x256 probe passes.
+fn compute_has_nvenc<F>(
+    ffmpeg_lists_nvenc: bool,
+    detected_hw_encoder: Option<&str>,
+    nvidia_gpu_present: bool,
+    active_nvenc_probe: F,
+) -> bool
+where
+    F: FnOnce() -> bool,
+{
+    if !ffmpeg_lists_nvenc {
+        return false;
+    }
+    if detected_hw_encoder == Some("h264_nvenc") {
+        return true;
+    }
+    nvidia_gpu_present && active_nvenc_probe()
 }
 
 fn probe_ffmpeg() -> (Option<String>, bool, bool) {
@@ -256,6 +286,53 @@ mod tests {
         let (cpu_backends, cpu_recommended) = platform::cef_env::classify_gpu_devices(&[]);
         assert_eq!(cpu_backends, vec!["cpu-swiftshader"]);
         assert_eq!(cpu_recommended, "cpu-swiftshader");
+    }
+
+    #[test]
+    fn has_nvenc_requires_verified_nvenc_not_just_ffmpeg_listing() {
+        use std::cell::Cell;
+
+        let calls = Cell::new(0);
+        let probe = || {
+            calls.set(calls.get() + 1);
+            true
+        };
+        // FFmpeg not listing h264_nvenc always reports false.
+        assert!(!compute_has_nvenc(false, Some("h264_nvenc"), true, probe));
+        assert_eq!(calls.get(), 0);
+
+        // Detected h264_nvenc is accepted without an extra active probe.
+        assert!(compute_has_nvenc(true, Some("h264_nvenc"), false, probe));
+        assert_eq!(calls.get(), 0);
+
+        // AMD-only host (detected amf, no NVIDIA device) reports false without probing NVENC,
+        // even though ffmpeg-essentials lists h264_nvenc at compile time.
+        assert!(!compute_has_nvenc(true, Some("h264_amf"), false, probe));
+        assert_eq!(calls.get(), 0);
+
+        // Intel-only host likewise reports false.
+        assert!(!compute_has_nvenc(true, Some("h264_qsv"), false, probe));
+        assert_eq!(calls.get(), 0);
+
+        // NVIDIA device present + passing active probe reports true even when an explicit override
+        // selected another encoder.
+        assert!(compute_has_nvenc(true, Some("h264_amf"), true, probe));
+        assert_eq!(calls.get(), 1);
+
+        // NVIDIA device present but failing active probe reports false.
+        assert!(!compute_has_nvenc(true, None, true, || false));
+    }
+
+    #[test]
+    fn has_nvidia_gpu_recognizes_windows_gpu_names_and_linux_device_nodes() {
+        assert!(has_nvidia_gpu(&["NVIDIA GeForce RTX 4060".to_string()]));
+        assert!(has_nvidia_gpu(&["/dev/nvidia0".to_string()]));
+        assert!(!has_nvidia_gpu(&[
+            "AMD Radeon(TM) Graphics".to_string(),
+            "AMD Radeon 610M".to_string()
+        ]));
+        assert!(!has_nvidia_gpu(&["Intel(R) UHD Graphics".to_string()]));
+        assert!(!has_nvidia_gpu(&[]));
     }
 
     #[test]
