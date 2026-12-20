@@ -167,12 +167,14 @@ pub mod shm {
 pub mod ipc {
     use cef_rs_core::{ErrorCode, RenderResult, StructuredError};
     use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpStream;
+    use std::net::{Shutdown, TcpStream};
     use std::time::Duration;
 
     pub struct WorkerChannels {
         pub progress_writer: Box<dyn Write + Send>,
         pub cmd_reader: Option<Box<dyn BufRead + Send>>,
+        /// Flushes and shuts down the loopback TCP socket cleanly (FIN instead of RST) on exit.
+        pub shutdown: Option<Box<dyn FnOnce() + Send>>,
     }
 
     pub fn set_cloexec_fd(_fd: Option<i32>) {}
@@ -236,7 +238,16 @@ pub mod ipc {
                 true,
             )
         })?;
+        let shutdown_stream = stream.try_clone().map_err(|err| {
+            StructuredError::new(
+                ErrorCode::InternalError,
+                format!("Failed cloning parent IPC shutdown handle: {err}"),
+                "Retry the render.",
+                true,
+            )
+        })?;
         let _ = writer.set_read_timeout(None);
+        let _ = shutdown_stream.set_read_timeout(None);
         let progress_writer: Box<dyn Write + Send> = Box::new(writer);
         let _ = stream.set_read_timeout(None);
         let cmd_reader: Option<Box<dyn BufRead + Send>> = if need_cmd {
@@ -244,9 +255,13 @@ pub mod ipc {
         } else {
             None
         };
+        let shutdown: Option<Box<dyn FnOnce() + Send>> = Some(Box::new(move || {
+            let _ = shutdown_stream.shutdown(Shutdown::Both);
+        }));
         Ok(WorkerChannels {
             progress_writer,
             cmd_reader,
+            shutdown,
         })
     }
 }

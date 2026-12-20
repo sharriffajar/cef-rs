@@ -194,16 +194,30 @@ pub fn run_preview_job(
     let mut worker_error = None;
     let mut render_ms = None;
 
-    let read_res = worker.read_messages(|msg| match msg {
-        WorkerMessage::PreviewWritten { path, .. } => written_paths.push(path),
-        WorkerMessage::Completed { elapsed_ms, .. } => render_ms = Some(elapsed_ms),
-        WorkerMessage::TabError { error, .. } | WorkerMessage::Error(error)
-            if worker_error.is_none() =>
-        {
-            worker_error = Some(error);
-        }
-        _ => {}
-    });
+    // Windows loopback TCP workers may close with WSAECONNRESET (os error 10054) while the
+    // process exits; once every requested preview frame has arrived (or the worker already sent
+    // a structured error), that teardown reset/EOF is a clean end-of-stream rather than a failure.
+    let all_frames_received = std::cell::Cell::new(validated_paths.is_empty());
+    let worker_error_seen = std::cell::Cell::new(false);
+    let read_res = worker.read_messages_until_teardown(
+        |msg| match msg {
+            WorkerMessage::PreviewWritten { path, .. } => {
+                written_paths.push(path);
+                if written_paths.len() >= validated_paths.len() {
+                    all_frames_received.set(true);
+                }
+            }
+            WorkerMessage::Completed { elapsed_ms, .. } => render_ms = Some(elapsed_ms),
+            WorkerMessage::TabError { error, .. } | WorkerMessage::Error(error)
+                if worker_error.is_none() =>
+            {
+                worker_error = Some(error);
+                worker_error_seen.set(true);
+            }
+            _ => {}
+        },
+        || all_frames_received.get() || worker_error_seen.get(),
+    );
 
     if let Err(err) = read_res {
         worker.terminate_and_reap();

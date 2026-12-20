@@ -100,13 +100,23 @@ impl PumpSignal {
 
 pub struct ProgressWriter {
     writer: Option<Box<dyn Write + Send>>,
+    shutdown: Option<Box<dyn FnOnce() + Send>>,
     line_buf: Vec<u8>,
 }
 
 impl ProgressWriter {
+    #[cfg(test)]
     pub fn from_writer(writer: Option<Box<dyn Write + Send>>) -> Self {
+        Self::from_writer_with_shutdown(writer, None)
+    }
+
+    pub fn from_writer_with_shutdown(
+        writer: Option<Box<dyn Write + Send>>,
+        shutdown: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Self {
         Self {
             writer,
+            shutdown,
             line_buf: Vec::with_capacity(256),
         }
     }
@@ -120,6 +130,24 @@ impl ProgressWriter {
                 let _ = writer.flush();
             }
         }
+    }
+
+    /// Flushes and closes the IPC transport cleanly. On Windows TCP IPC the shutdown hook calls
+    /// `TcpStream::shutdown(Shutdown::Both)` so Winsock sends FIN instead of RST on process exit.
+    pub fn shutdown(&mut self) {
+        if let Some(mut writer) = self.writer.take() {
+            let _ = writer.flush();
+            drop(writer);
+        }
+        if let Some(shutdown) = self.shutdown.take() {
+            shutdown();
+        }
+    }
+}
+
+impl Drop for ProgressWriter {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
