@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.1)"
+        description: "Release tag (e.g. v0.3.0-rc.1 or v0.3.0)"
         required: true
-        default: "v0.2.1"
+        default: "v0.3.0-rc.1"
 
 permissions:
   contents: write
@@ -157,6 +157,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          prerelease: ${{ contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') }}
           generate_release_notes: true
           body: |
             ## cef-rs ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
@@ -169,15 +170,13 @@ jobs:
             - `cef-rs-macos-arm64.tar.gz`
             - `SHA256SUMS.txt`
 
-            See `README.md` → **Installation (Prebuilt Release v0.2.1)** for download, CEF runtime setup, `ffmpeg` setup, and `doctor --json` verification.
+            ### v0.3.0-rc.1 Highlights
 
-            ### v0.2.1 Highlights
+            - **`OnAcceleratedPaint` GPU capture backends across all desktop targets:** Windows (D3D11 + `ID3D11VideoProcessor` BGRA→NV12), Linux (Vulkan DMA-BUF + SPIR-V NV12), and macOS (IOSurface + Metal MSL NV12) with a 3-slot async staging ring and `SendExternalBeginFrame` lockstep.
+            - **`--transparent` alpha-preserving video pipeline:** WebM VP9 `yuva420p`, ProRes 4444, FFV1, and raw RGBA/PNG output, with a straight-alpha un-premultiply LUT (zero dark halos).
+            - **Additive CLI flags with safe fallback:** `--capture-mode`, `--begin-frame-mode`, `--transparent`, `--alpha-codec`, and `--alpha-mode`, with automatic `CpuOnPaint` fallback and structured `--capture-mode gpu` fail-fast behavior.
 
-            - **Zero-config CEF runtime discovery:** `doctor --json` and render auto-detect `<exe_dir>/cef-runtime` and `./cef-runtime` when `--cef-dir` / `CEF_PATH` are unset.
-            - **Vendor-prioritized FFmpeg hardware probing:** AMD/Radeon → `h264_amf`, NVIDIA → `h264_nvenc`, Intel → `h264_qsv`, macOS → `h264_videotoolbox`, stopping at the first passing active probe.
-            - **Accurate `doctor --json`:** `has_nvenc` is reported `true` only when NVENC is actually verified (no false positives on AMD/Intel-only hosts).
-            - **Clean Windows `render-frame` teardown:** worker IPC flush + TCP shutdown and tolerant post-frame `WSAECONNRESET` (`os error 10054`) handling eliminate the spurious `INTERNAL_ERROR` after a valid PNG is written.
-            - **Resilient CEF downloads and updated examples:** `download-cef.ps1` / `download-cef.sh` resume and retry downloads; the Quick Start example uses `--workers 1` (recommended for single-iGPU laptops).
+            Installation steps remain documented against the latest stable `v0.2.1` in `README.md` until the final `v0.3.0` release.
 
             ### Quick Start render (`test-scene.html`)
 
