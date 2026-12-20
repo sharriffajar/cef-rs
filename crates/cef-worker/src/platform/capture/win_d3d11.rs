@@ -242,7 +242,7 @@ impl WinD3D11CaptureBackend {
                     Denominator: 1,
                 },
                 InputWidth: width,
-                InputHeight: height + 1,
+                InputHeight: height + 2,
                 OutputFrameRate: DXGI_RATIONAL {
                     Numerator: fps.max(1),
                     Denominator: 1,

@@ -4,9 +4,9 @@ use crate::platform::shm::ShmAttachment;
 use crate::shm_pool::{ShmPool, ShmRegion};
 use crate::worker_ipc::{parse_worker_message_line, spawn_worker, WorkerProcess, WorkerSpawnSpec};
 use cef_rs_core::{
-    CaptureConfig, ErrorCode, FrameDispatcher, PreviewJob, ProgressEvent, ProgressEventKind,
-    RenderJob, RenderResult, SecurityPolicy, StructuredError, WorkerCommand, WorkerMessage,
-    WORKER_PROTOCOL_VERSION,
+    ActiveCaptureCaps, CaptureConfig, CaptureMode, ErrorCode, FrameDispatcher, PreviewJob,
+    ProgressEvent, ProgressEventKind, RenderJob, RenderResult, SecurityPolicy, StructuredError,
+    WorkerCommand, WorkerMessage, WORKER_PROTOCOL_VERSION,
 };
 use cef_rs_encoder::{FfmpegPipe, FfmpegPipeConfig, FfmpegSpawnOptions};
 use serde::{Deserialize, Serialize};
@@ -92,6 +92,67 @@ impl CancellationHandle {
 
     pub fn escalate_sigkill(&self) {
         self.signal_all(true);
+    }
+}
+
+/// Fast probe window for an accelerated capture backend to deliver its first frame before
+/// `--capture-mode auto` falls back to `CpuOnPaint` (or explicit `gpu` fails fast).
+pub const ACCELERATED_FIRST_FRAME_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn is_accelerated_capture_backend(name: &str) -> bool {
+    matches!(name, "win-d3d11" | "linux-dmabuf" | "mac-iosurface")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirstFrameAction {
+    Wait,
+    FallbackToCpu,
+    FailStrict,
+}
+
+struct FirstFrameGuard {
+    mode: CaptureMode,
+    deadline: Option<Instant>,
+    backend: Option<String>,
+}
+
+impl FirstFrameGuard {
+    fn new(mode: CaptureMode) -> Self {
+        Self {
+            mode,
+            deadline: None,
+            backend: None,
+        }
+    }
+
+    fn on_worker_ready(&mut self, caps: &ActiveCaptureCaps) {
+        if self.mode != CaptureMode::Cpu && is_accelerated_capture_backend(&caps.backend) {
+            self.backend = Some(caps.backend.clone());
+            self.deadline = Some(Instant::now() + ACCELERATED_FIRST_FRAME_PROBE_TIMEOUT);
+        }
+    }
+
+    fn on_frame_ready(&mut self) {
+        self.deadline = None;
+    }
+
+    fn backend_name(&self) -> &str {
+        self.backend.as_deref().unwrap_or("accelerated")
+    }
+
+    fn poll(&mut self, now: Instant) -> FirstFrameAction {
+        let Some(deadline) = self.deadline else {
+            return FirstFrameAction::Wait;
+        };
+        if now < deadline {
+            return FirstFrameAction::Wait;
+        }
+        self.deadline = None;
+        match self.mode {
+            CaptureMode::Auto => FirstFrameAction::FallbackToCpu,
+            CaptureMode::Gpu => FirstFrameAction::FailStrict,
+            CaptureMode::Cpu => FirstFrameAction::Wait,
+        }
     }
 }
 
@@ -578,6 +639,8 @@ pub fn run_render_job_with_capture(
     let mut next_submit: u32 = 0;
     let mut fatal_error: Option<StructuredError> = None;
     let mut worker_eof = false;
+    let mut first_frame_guard = FirstFrameGuard::new(capture.capture_mode);
+    let mut auto_fallback_triggered = false;
 
     while !dispatcher.is_complete() {
         if cancel.is_cancelled() {
@@ -616,6 +679,7 @@ pub fn run_render_job_with_capture(
                             caps.backend, caps.pix_fmt, caps.frame_bytes, reason
                         );
                     }
+                    first_frame_guard.on_worker_ready(&caps);
                 }
                 WorkerMessage::TabReady { tab_id } => {
                     idle_tabs.push_back(tab_id);
@@ -635,6 +699,7 @@ pub fn run_render_job_with_capture(
                     frame,
                     slot_id,
                 } => {
+                    first_frame_guard.on_frame_ready();
                     if !shm_pool.is_in_use(slot_id) {
                         fatal_error = Some(protocol_violation(format!(
                             "FrameReady referenced slot {slot_id}, which is not currently owned by the shared-memory pool."
@@ -754,7 +819,26 @@ pub fn run_render_job_with_capture(
                     break;
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => match first_frame_guard.poll(Instant::now()) {
+                FirstFrameAction::Wait => {}
+                FirstFrameAction::FallbackToCpu => {
+                    auto_fallback_triggered = true;
+                    break;
+                }
+                FirstFrameAction::FailStrict => {
+                    fatal_error = Some(StructuredError::new(
+                            ErrorCode::InternalError,
+                            format!(
+                                "Accelerated capture backend '{}' produced no first frame within {}s; --capture-mode gpu is strict and will not fall back.",
+                                first_frame_guard.backend_name(),
+                                ACCELERATED_FIRST_FRAME_PROBE_TIMEOUT.as_secs()
+                            ),
+                            "Use --capture-mode auto for automatic CpuOnPaint fallback or inspect the Windows GPU/D3D11 driver.",
+                            true,
+                        ));
+                    break;
+                }
+            },
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if !dispatcher.is_complete() {
                     fatal_error = Some(StructuredError::new(
@@ -767,6 +851,26 @@ pub fn run_render_job_with_capture(
                 break;
             }
         }
+    }
+
+    if auto_fallback_triggered {
+        eprintln!(
+            "[cef-rs] accelerated capture received no first frame; falling back to cpu-onpaint"
+        );
+        let _ = worker.send_command(&WorkerCommand::Shutdown);
+        worker.close_cmd_pipe();
+        let _ = encode_tx.send(EncodeCmd::Abort);
+        worker.terminate_and_reap();
+        let _ = encode_handle.join();
+        let _ = reader_handle.join();
+        cancel.unregister_pgid(pgid);
+        cancel.set_ffmpeg_pid(None);
+        reap_zombies_nonblocking();
+        let fallback_capture = CaptureConfig {
+            capture_mode: CaptureMode::Cpu,
+            ..capture.clone()
+        };
+        return run_render_job_with_capture(ctx, job, fallback_capture, cancel, on_progress);
     }
 
     // Tear down worker and central FFmpeg cleanly.
@@ -898,5 +1002,49 @@ mod tests {
         let stale = slots.accept_ready(1, 2, 8).unwrap_err();
         assert_eq!(stale.code, ErrorCode::InternalError);
         assert!(stale.message.contains("not in flight"));
+    }
+    #[test]
+    fn accelerated_first_frame_guard_falls_back_for_auto_and_fails_for_gpu() {
+        let caps = ActiveCaptureCaps {
+            backend: "win-d3d11".to_string(),
+            pix_fmt: cef_rs_core::PixelFormat::Nv12,
+            frame_bytes: 1920 * 1080 * 3 / 2,
+            begin_frame_active: true,
+            fallback_reason: None,
+        };
+        let mut auto_guard = FirstFrameGuard::new(CaptureMode::Auto);
+        auto_guard.on_worker_ready(&caps);
+        let deadline = auto_guard
+            .deadline
+            .expect("accelerated auto guard arms deadline");
+        assert_eq!(
+            auto_guard.poll(deadline - Duration::from_millis(1)),
+            FirstFrameAction::Wait
+        );
+        assert_eq!(auto_guard.poll(deadline), FirstFrameAction::FallbackToCpu);
+
+        let mut auto_with_frame = FirstFrameGuard::new(CaptureMode::Auto);
+        auto_with_frame.on_worker_ready(&caps);
+        auto_with_frame.on_frame_ready();
+        assert_eq!(
+            auto_with_frame.poll(Instant::now() + Duration::from_secs(60)),
+            FirstFrameAction::Wait
+        );
+
+        let mut gpu_guard = FirstFrameGuard::new(CaptureMode::Gpu);
+        gpu_guard.on_worker_ready(&caps);
+        let deadline = gpu_guard.deadline.expect("strict gpu guard arms deadline");
+        assert_eq!(gpu_guard.poll(deadline), FirstFrameAction::FailStrict);
+
+        // CPU fallback caps never arm the accelerated first-frame guard.
+        let mut cpu_guard = FirstFrameGuard::new(CaptureMode::Auto);
+        cpu_guard.on_worker_ready(&ActiveCaptureCaps {
+            backend: "cpu-onpaint".to_string(),
+            ..caps
+        });
+        assert_eq!(
+            cpu_guard.poll(Instant::now() + Duration::from_secs(60)),
+            FirstFrameAction::Wait
+        );
     }
 }

@@ -567,7 +567,7 @@ impl LinuxDmaBufCaptureBackend {
         };
         let extent = vk::Extent3D {
             width: self.width,
-            height: self.height + 1,
+            height: self.height + 2,
             depth: 1,
         };
         let plane_layout = vk::SubresourceLayout {
