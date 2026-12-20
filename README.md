@@ -6,6 +6,46 @@
 
 Deterministic, AI-first headless video renderer for Three.js, WebGL2, and Remotion scenes built in Rust on top of Chromium Embedded Framework (CEF) Off-Screen Rendering (OSR).
 
+## Showreel: *Dari Kode Jadi Gerak*
+
+[![Dari Kode Jadi Gerak — cef-rs v0.2.1 showreel poster](assets/showreel-poster.png)](https://github.com/sharriffajar/cef-rs/releases/download/v0.2.1/dari-kode-jadi-gerak-1080p.mp4)
+
+*Dari Kode Jadi Gerak* ("From Code to Motion") is the official `cef-rs` showreel: a **100% self-contained single-file HTML + WebGL2** scene ([`examples/dari-kode-jadi-gerak.html`](examples/dari-kode-jadi-gerak.html)) with **zero external libraries**, a **4-pass FBO bloom** chain, **1,600 GPU assembly particles**, and **synchronized DOM typography**, rendered at **1920×1080 @ 30 fps (450 frames / 15.0 s)**.
+
+[▶ Watch / download the 1080p MP4 — `v0.2.1` release asset](https://github.com/sharriffajar/cef-rs/releases/download/v0.2.1/dari-kode-jadi-gerak-1080p.mp4)
+
+From the repository root (with a CEF runtime installed per the setup guide below), reproduce the fastest official render:
+
+```bash
+mkdir -p out
+./cef-rs-renderer render \
+  --allow-file-root "$PWD/examples" \
+  --url "file://$PWD/examples/dari-kode-jadi-gerak.html" \
+  --width 1920 --height 1080 --fps 30 --total-frames 450 \
+  --workers 1 --backend gpu-egl \
+  --output out/dari-kode-jadi-gerak-1080p.mp4 \
+  --progress-format none --overwrite --json
+```
+
+### Showreel Benchmark Table (1920×1080, 30 fps, 450 frames)
+
+**Kaggle NVIDIA Tesla T4** — 4 vCPU, 2× Tesla T4, driver `580.178.04`, `v0.2.1` prebuilt; one verified run per configuration, **450/450 frames decoded by `ffprobe`**, wall time includes process startup/teardown:
+
+| Configuration | Encoder | Wall time | Eff. FPS | ms/frame | Peak VRAM | Frames | Stale drops | GPU vs CPU |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `gpu-egl w=1` | `h264_nvenc` | **86.31 s** | **5.21** | **191.8** | 158 MB | 450/450 | 1 | **60.1% faster (2.51× FPS)** |
+| `gpu-vulkan w=2` | `h264_nvenc` | 91.09 s | 4.94 | 202.4 | 158 MB | 450/450 | 4 | **57.9% faster (2.38× FPS)** |
+| `gpu-vulkan w=1` | `h264_nvenc` | 97.96 s | 4.59 | 217.7 | 158 MB | 450/450 | 1 | **54.8% faster (2.21× FPS)** |
+| `cpu-swiftshader w=1` | `libx264` | 216.53 s | 2.08 | 481.2 | 0 MB | 450/450 | 4 | CPU baseline |
+
+**Windows 11 consumer laptop** — AMD Ryzen 3 7320U, Radeon 610M iGPU, 8 GB RAM, `gpu-d3d11` + `h264_amf`:
+
+| Configuration | Wall time | Eff. FPS | ms/frame | Frames | Notes |
+|---|---:|---:|---:|---:|---|
+| `gpu-d3d11` (`h264_amf`) — verified Windows 11 run | 94.5 s | 4.76 | 210 | 450/450 | verified |
+
+Poster frame 345 (`Frame presisi. Gerak hidup.`) was rendered via `render-frame` (`gpu-egl`, 1920×1080); 2/2 runs produced the identical PNG SHA-256 (`c084a584…`). The lightweight preview committed at `assets/showreel-poster.png` is an optimized 1280×720 PNG (496,714 bytes).
+
 ## Architecture Overview
 
 `cef-rs-renderer` separates orchestration, browser rendering, and video encoding into **3 independent entities** with clean process and license boundaries:

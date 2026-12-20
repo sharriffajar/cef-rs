@@ -1,0 +1,1835 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Dari Kode Jadi Gerak - cef-rs-renderer</title>
+    <style>
+      :root {
+        --cyan: #38d6ff;
+        --pink: #ff4fa3;
+        --amber: #ffb347;
+        --ink: #f4f8ff;
+        --muted: #9bb6d0;
+        --sans: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+        --serif: Georgia, "Times New Roman", serif;
+        --mono: "Cascadia Code", "Cascadia Mono", Consolas, monospace;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #000;
+        font-family: var(--sans);
+        -webkit-font-smoothing: antialiased;
+      }
+      canvas#scene {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+      }
+      #overlay {
+        position: fixed;
+        inset: 0;
+        overflow: hidden;
+        pointer-events: none;
+        color: var(--ink);
+        opacity: 0;
+      }
+
+      /* ---------- frame and hud ---------- */
+      #frame {
+        position: absolute;
+        inset: 2.85vw;
+        border: 1px solid rgba(148, 206, 255, 0.14);
+        opacity: 0;
+      }
+      .hud {
+        position: absolute;
+        font-family: var(--mono);
+        font-size: 0.62vw;
+        font-weight: 400;
+        letter-spacing: 0.27em;
+        text-transform: uppercase;
+        color: rgba(167, 200, 229, 0.66);
+        white-space: nowrap;
+        opacity: 0;
+      }
+      .hud-tl {
+        top: 4.62vw;
+        left: 6.75vw;
+        display: flex;
+        align-items: center;
+        gap: 0.62vw;
+      }
+      .hud-dot {
+        display: inline-block;
+        width: 0.38vw;
+        height: 0.38vw;
+        border-radius: 50%;
+        background: var(--cyan);
+        box-shadow: 0 0 12px var(--cyan);
+      }
+      .hud-tr {
+        top: 4.62vw;
+        right: 6.75vw;
+      }
+      .hud-bl {
+        bottom: 4.62vw;
+        left: 6.75vw;
+      }
+      .hud-br {
+        bottom: 4.62vw;
+        right: 6.75vw;
+      }
+
+      /* ---------- opening block ---------- */
+      #open-block {
+        position: absolute;
+        left: 8.2vw;
+        top: 50%;
+        width: 46vw;
+        will-change: transform;
+      }
+      #open-kicker {
+        display: flex;
+        align-items: center;
+        gap: 0.85vw;
+        font-family: var(--mono);
+        font-size: 0.8vw;
+        letter-spacing: 0.36em;
+        text-transform: uppercase;
+        color: var(--cyan);
+        opacity: 0;
+        white-space: nowrap;
+      }
+      #open-kicker::before {
+        content: "";
+        width: 2.2vw;
+        height: 1px;
+        background: linear-gradient(90deg, var(--cyan), rgba(56, 214, 255, 0.15));
+      }
+      #open-title {
+        margin-top: 1.15vw;
+        white-space: nowrap;
+      }
+      .title-row {
+        white-space: nowrap;
+        font-weight: 250;
+      }
+      #open-row1 {
+        font-family: var(--sans);
+        font-size: 4.55vw;
+        line-height: 1.04;
+        letter-spacing: 0.135em;
+        text-transform: uppercase;
+        color: #f2f7ff;
+        text-shadow: 0 0 36px rgba(80, 175, 255, 0.22);
+      }
+      #open-row2-mask {
+        overflow: hidden;
+        margin-top: -0.14vw;
+        padding-right: 0.14em;
+        padding-bottom: 0.28em;
+        margin-bottom: -0.28em;
+        white-space: nowrap;
+      }
+      #open-row2 {
+        display: inline-block;
+        font-family: var(--serif);
+        font-style: italic;
+        font-weight: 400;
+        font-size: 6.75vw;
+        line-height: 1.02;
+        letter-spacing: -0.012em;
+        background: linear-gradient(96deg, #8fe6ff 0%, #e9f8ff 42%, #ffd3e8 72%, #ff9fca 100%);
+        -webkit-background-clip: text;
+        background-clip: text;
+        color: transparent;
+        -webkit-text-fill-color: transparent;
+        will-change: transform, opacity;
+        opacity: 0;
+      }
+      #open-row1 span {
+        display: inline-block;
+        will-change: transform, opacity;
+      }
+      #open-rule {
+        margin-top: 1.5vw;
+        width: 12vw;
+        height: 2px;
+        border-radius: 2px;
+        transform-origin: left center;
+        transform: scaleX(0);
+        background: linear-gradient(90deg, var(--cyan), var(--pink) 58%, rgba(255, 255, 255, 0));
+        box-shadow: 0 0 14px rgba(56, 214, 255, 0.35);
+      }
+      #open-sub {
+        margin-top: 1.25vw;
+        padding-left: 0.2em;
+        font-family: var(--mono);
+        font-size: 0.78vw;
+        letter-spacing: 0.37em;
+        text-transform: uppercase;
+        color: #b6cee3;
+        opacity: 0;
+        white-space: nowrap;
+      }
+
+      /* ---------- feature chapters ---------- */
+      .feature {
+        position: absolute;
+        left: 8.2vw;
+        top: 50%;
+        width: 44vw;
+        isolation: isolate;
+        opacity: 0;
+        will-change: transform, opacity;
+      }
+      .f-ghost {
+        position: absolute;
+        left: -0.65vw;
+        top: -5.9vw;
+        z-index: 0;
+        font-family: var(--sans);
+        font-weight: 250;
+        font-size: 13.2vw;
+        line-height: 0.8;
+        letter-spacing: -0.05em;
+        color: transparent;
+        -webkit-text-stroke: 1px rgba(196, 224, 255, 0.13);
+        user-select: none;
+      }
+      .f-inner {
+        position: relative;
+        z-index: 1;
+      }
+      .f-kicker {
+        position: relative;
+        display: flex;
+        align-items: center;
+        padding-left: 0.72vw;
+        font-family: var(--mono);
+        font-size: 0.8vw;
+        letter-spacing: 0.34em;
+        text-transform: uppercase;
+        color: var(--accent);
+        white-space: nowrap;
+      }
+      .f-kicker::before {
+        content: "";
+        position: absolute;
+        left: 0;
+        top: 50%;
+        width: 0.44vw;
+        height: 0.44vw;
+        border-radius: 50%;
+        background: var(--accent);
+        box-shadow: 0 0 16px var(--accent);
+        transform: translateY(-50%);
+      }
+      .f-title {
+        margin-top: 0.95vw;
+        font-family: var(--sans);
+        font-weight: 250;
+        font-size: 5.65vw;
+        line-height: 0.98;
+        letter-spacing: 0.012em;
+        color: #f4f9ff;
+        white-space: nowrap;
+        text-shadow:
+          0 0 42px var(--accent-soft),
+          0 0 110px rgba(30, 90, 220, 0.18);
+      }
+      .feature[data-i="2"] .f-title {
+        font-size: 4.95vw;
+        letter-spacing: 0.006em;
+        margin-top: 1.3vw;
+        margin-bottom: 0.25vw;
+      }
+      .f-desc {
+        margin-top: 1.15vw;
+        font-family: var(--sans);
+        font-weight: 350;
+        font-size: 1.58vw;
+        line-height: 1.4;
+        letter-spacing: 0.02em;
+        color: #c9dcef;
+        white-space: nowrap;
+      }
+      .f-desc em {
+        font-family: var(--serif);
+        font-style: italic;
+        font-weight: 400;
+        font-size: 1.13em;
+        letter-spacing: 0;
+        color: #f1f8ff;
+      }
+      .f-rule {
+        position: relative;
+        margin-top: 1.55vw;
+        width: 25vw;
+        height: 1px;
+        background: rgba(160, 198, 232, 0.16);
+        overflow: hidden;
+      }
+      .f-rule i {
+        position: absolute;
+        inset: 0;
+        display: block;
+        background: linear-gradient(90deg, var(--accent), rgba(255, 255, 255, 0.9));
+        transform-origin: left center;
+        transform: scaleX(0);
+      }
+
+      #steps {
+        position: absolute;
+        left: 8.2vw;
+        bottom: 4.62vw;
+        display: flex;
+        align-items: center;
+        gap: 1.35vw;
+        opacity: 0;
+        white-space: nowrap;
+      }
+      .step {
+        display: flex;
+        align-items: center;
+        gap: 0.55vw;
+        font-family: var(--mono);
+        font-size: 0.66vw;
+        letter-spacing: 0.24em;
+        text-transform: uppercase;
+        color: rgba(160, 194, 224, 0.46);
+      }
+      .step .s-dot {
+        width: 0.34vw;
+        height: 0.34vw;
+        border-radius: 50%;
+        background: rgba(160, 194, 224, 0.32);
+      }
+      .step.active {
+        color: #f4f8ff;
+      }
+      .step.active .s-dot {
+        background: var(--accent);
+        box-shadow: 0 0 14px var(--accent);
+      }
+      .step.done {
+        color: rgba(205, 226, 244, 0.72);
+      }
+      .step.done .s-dot {
+        background: var(--accent);
+        opacity: 0.75;
+      }
+
+      #assemble {
+        position: absolute;
+        left: 50%;
+        bottom: 14.2vh;
+        display: flex;
+        align-items: center;
+        gap: 0.9vw;
+        padding-left: 0.42em;
+        font-family: var(--mono);
+        font-size: 0.76vw;
+        letter-spacing: 0.42em;
+        text-transform: uppercase;
+        color: rgba(214, 234, 250, 0.86);
+        white-space: nowrap;
+        opacity: 0;
+      }
+      .assemble-dot {
+        display: inline-block;
+        width: 0.36vw;
+        height: 0.36vw;
+        border-radius: 50%;
+      }
+
+      /* ---------- final lockup ---------- */
+      #tagline {
+        position: absolute;
+        left: 50%;
+        top: 53.6vh;
+        width: 86vw;
+        transform: translateX(-50%);
+        text-align: center;
+      }
+      .tag-mask {
+        overflow: hidden;
+        padding: 0 0.12em 0.15em;
+        margin-bottom: -0.15em;
+      }
+      .tag-line {
+        display: inline-block;
+        white-space: nowrap;
+        will-change: transform, opacity;
+        opacity: 0;
+      }
+      .tag-sans {
+        font-family: var(--sans);
+        font-weight: 250;
+        font-size: 5vw;
+        line-height: 1.08;
+        letter-spacing: 0.012em;
+        color: #f5f9ff;
+        text-shadow: 0 0 40px rgba(80, 175, 255, 0.22);
+      }
+      .tag-serif {
+        padding-right: 0.08em;
+        font-family: var(--serif);
+        font-style: italic;
+        font-weight: 400;
+        font-size: 5.9vw;
+        line-height: 1.08;
+        letter-spacing: 0.002em;
+        background: linear-gradient(94deg, #95e7ff 0%, #f3fbff 40%, #ffd3e7 72%, #ffa1cb 100%);
+        -webkit-background-clip: text;
+        background-clip: text;
+        color: transparent;
+        -webkit-text-fill-color: transparent;
+      }
+      #tag-rule {
+        margin: 1.15vw auto 0;
+        width: 5.2vw;
+        height: 2px;
+        border-radius: 2px;
+        background: linear-gradient(90deg, var(--cyan), var(--pink) 55%, var(--amber));
+        box-shadow: 0 0 16px rgba(110, 190, 255, 0.42);
+        transform-origin: center center;
+        transform: scaleX(0);
+        opacity: 0;
+      }
+      #brand-row {
+        position: absolute;
+        left: 50%;
+        top: 82.8vh;
+        display: flex;
+        align-items: center;
+        gap: 1.2vw;
+        transform: translateX(-50%);
+        white-space: nowrap;
+        opacity: 0;
+      }
+      .brand-line {
+        display: block;
+        width: 4.3vw;
+        height: 1px;
+        transform: scaleX(0);
+      }
+      .brand-line.left {
+        background: linear-gradient(90deg, rgba(160, 210, 255, 0), rgba(190, 224, 255, 0.55));
+        transform-origin: right center;
+      }
+      .brand-line.right {
+        background: linear-gradient(90deg, rgba(190, 224, 255, 0.55), rgba(160, 210, 255, 0));
+        transform-origin: left center;
+      }
+      #brand-wordmark {
+        display: inline-block;
+        padding-left: 0.2em;
+        font-family: var(--mono);
+        font-size: 1.16vw;
+        font-weight: 500;
+        letter-spacing: 0.2em;
+        color: #edf6ff;
+        text-shadow: 0 0 22px rgba(70, 170, 255, 0.35);
+      }
+      #brand-sub {
+        position: absolute;
+        left: 50%;
+        top: 88.2vh;
+        padding-left: 0.36em;
+        transform: translateX(-50%);
+        font-family: var(--mono);
+        font-size: 0.62vw;
+        letter-spacing: 0.36em;
+        text-transform: uppercase;
+        color: rgba(161, 193, 222, 0.7);
+        white-space: nowrap;
+        opacity: 0;
+      }
+
+      /* ---------- end card ---------- */
+      #brand-hero {
+        position: absolute;
+        left: 50%;
+        top: 57.2vh;
+        width: 90vw;
+        transform: translateX(-50%);
+        text-align: center;
+        white-space: nowrap;
+        opacity: 0;
+        will-change: transform, opacity;
+      }
+      #hero-word {
+        display: inline-block;
+        padding-left: 0.072em;
+        font-family: var(--sans);
+        font-weight: 250;
+        font-size: 3.5vw;
+        line-height: 1.05;
+        letter-spacing: 0.072em;
+        color: #f6faff;
+        text-shadow:
+          0 0 36px rgba(70, 170, 255, 0.36),
+          0 0 90px rgba(255, 79, 163, 0.16);
+        will-change: transform;
+      }
+      #hero-rule {
+        margin: 1.15vw auto 0;
+        width: 6.4vw;
+        height: 2px;
+        border-radius: 2px;
+        background: linear-gradient(90deg, var(--cyan), var(--pink) 55%, var(--amber));
+        box-shadow: 0 0 16px rgba(110, 190, 255, 0.45);
+        transform-origin: center center;
+        transform: scaleX(0);
+      }
+      #hero-sub {
+        margin-top: 0.95vw;
+        padding-left: 0.38em;
+        font-family: var(--mono);
+        font-size: 0.75vw;
+        letter-spacing: 0.38em;
+        text-transform: uppercase;
+        color: rgba(170, 202, 230, 0.78);
+        white-space: nowrap;
+        opacity: 0;
+      }
+
+      #flash {
+        position: absolute;
+        left: 69%;
+        top: 50%;
+        width: 78vw;
+        height: 78vw;
+        transform: translate(-50%, -50%);
+        border-radius: 50%;
+        pointer-events: none;
+        opacity: 0;
+        background: radial-gradient(
+          closest-side,
+          rgba(200, 238, 255, 0.95) 0%,
+          rgba(110, 190, 255, 0.32) 26%,
+          rgba(60, 110, 255, 0.08) 50%,
+          rgba(0, 0, 0, 0) 72%
+        );
+        will-change: opacity, left, top;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="scene"></canvas>
+    <div id="overlay">
+      <div id="frame"></div>
+      <div class="hud hud-tl" id="hud-tl"><span class="hud-dot"></span>cef-rs-renderer</div>
+      <div class="hud hud-tr" id="hud-tr">Motion study / 01</div>
+      <div class="hud hud-bl" id="hud-bl">Dari kode jadi gerak</div>
+      <div class="hud hud-br" id="hud-br">15 dtk &middot; 30 fps</div>
+
+      <div id="open-block">
+        <div id="open-kicker">Motion study / 01</div>
+        <div id="open-title">
+          <div class="title-row" id="open-row1"></div>
+          <div id="open-row2-mask"><div class="title-row" id="open-row2">jadi gerak.</div></div>
+        </div>
+        <div id="open-rule"></div>
+        <div id="open-sub">Sebuah bumper dari cef-rs-renderer</div>
+      </div>
+
+      <div class="feature" data-i="0" style="--accent: #38d6ff; --accent-soft: rgba(56, 214, 255, 0.28)">
+        <div class="f-ghost">01</div>
+        <div class="f-inner">
+          <div class="f-kicker">01 / Adegan</div>
+          <div class="f-title">WebGL2</div>
+          <div class="f-desc">Adegan <em>digambar.</em></div>
+          <div class="f-rule"><i></i></div>
+        </div>
+      </div>
+
+      <div class="feature" data-i="1" style="--accent: #ff4fa3; --accent-soft: rgba(255, 79, 163, 0.26)">
+        <div class="f-ghost">02</div>
+        <div class="f-inner">
+          <div class="f-kicker">02 / Frame</div>
+          <div class="f-title">CEF OSR</div>
+          <div class="f-desc">Tiap frame <em>dirender.</em></div>
+          <div class="f-rule"><i></i></div>
+        </div>
+      </div>
+
+      <div class="feature" data-i="2" style="--accent: #ffb347; --accent-soft: rgba(255, 179, 71, 0.25)">
+        <div class="f-ghost">03</div>
+        <div class="f-inner">
+          <div class="f-kicker">03 / Video</div>
+          <div class="f-title">FFmpeg H.264</div>
+          <div class="f-desc">Rangkaian frame <em>jadi video.</em></div>
+          <div class="f-rule"><i></i></div>
+        </div>
+      </div>
+
+      <div id="steps">
+        <div class="step" style="--accent: #38d6ff"><span class="s-dot"></span>01 / WebGL2</div>
+        <div class="step" style="--accent: #ff4fa3"><span class="s-dot"></span>02 / CEF OSR</div>
+        <div class="step" style="--accent: #ffb347"><span class="s-dot"></span>03 / FFmpeg H.264</div>
+      </div>
+
+      <div id="assemble">
+        <span class="assemble-dot" style="background: #38d6ff; box-shadow: 0 0 10px #38d6ff"></span>
+        <span>Tiga lapis. Satu orbit.</span>
+        <span class="assemble-dot" style="background: #ffb347; box-shadow: 0 0 10px #ffb347"></span>
+      </div>
+
+      <div id="tagline">
+        <div class="tag-mask"><div class="tag-line tag-sans" id="tag-line1">Frame presisi.</div></div>
+        <div class="tag-mask"><div class="tag-line tag-serif" id="tag-line2">Gerak hidup.</div></div>
+        <div id="tag-rule"></div>
+      </div>
+
+      <div id="brand-row">
+        <span class="brand-line left"></span>
+        <span id="brand-wordmark">cef-rs-renderer</span>
+        <span class="brand-line right"></span>
+      </div>
+      <div id="brand-sub">Deterministic headless renderer</div>
+
+      <div id="brand-hero">
+        <div id="hero-word">cef-rs-renderer</div>
+        <div id="hero-rule"></div>
+        <div id="hero-sub">Deterministic headless renderer</div>
+      </div>
+
+      <div id="flash"></div>
+    </div>
+
+    <script>
+      (function () {
+        "use strict";
+
+        /* ============================================================
+           Shared helpers
+           ============================================================ */
+        const TAU = Math.PI * 2;
+        const FOV = (36 * Math.PI) / 180;
+        const clamp01 = (x) => Math.min(1, Math.max(0, x));
+        const lerp = (a, b, x) => a + (b - a) * x;
+        const smooth = (a, b, x) => {
+          const k = clamp01((x - a) / (b - a));
+          return k * k * (3 - 2 * k);
+        };
+        const easeOut = (x) => 1 - Math.pow(1 - clamp01(x), 3);
+        const easeInOut = (x) => {
+          const k = clamp01(x);
+          return k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
+        };
+        const gauss = (x, c, w) => Math.exp(-Math.pow((x - c) / w, 2));
+
+        function mulberry32(seed) {
+          let a = seed >>> 0;
+          return function () {
+            a = (a + 0x6d2b79f5) >>> 0;
+            let t = a;
+            t = Math.imul(t ^ (t >>> 15), t | 1);
+            t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+          };
+        }
+
+        /* ============================================================
+           Overlay setup and timeline
+           ============================================================ */
+        const $ = (id) => document.getElementById(id);
+        const overlay = $("overlay");
+        const frameEl = $("frame");
+        const hudTl = $("hud-tl");
+        const hudTr = $("hud-tr");
+        const hudBl = $("hud-bl");
+        const hudBr = $("hud-br");
+        const openBlock = $("open-block");
+        const openKicker = $("open-kicker");
+        const openRow1 = $("open-row1");
+        const openRow2 = $("open-row2");
+        const openRule = $("open-rule");
+        const openSub = $("open-sub");
+        const featureEls = Array.from(document.querySelectorAll(".feature"));
+        const featureBars = featureEls.map((el) => el.querySelector(".f-rule i"));
+        const stepsEl = $("steps");
+        const stepEls = Array.from(document.querySelectorAll(".step"));
+        const assembleEl = $("assemble");
+        const tagLine1 = $("tag-line1");
+        const tagLine2 = $("tag-line2");
+        const tagRule = $("tag-rule");
+        const brandRow = $("brand-row");
+        const brandLines = Array.from(document.querySelectorAll(".brand-line"));
+        const brandWordmark = $("brand-wordmark");
+        const brandSub = $("brand-sub");
+        const brandHero = $("brand-hero");
+        const heroWord = $("hero-word");
+        const heroRule = $("hero-rule");
+        const heroSub = $("hero-sub");
+        const flashEl = $("flash");
+
+        const FEATURES = [
+          { start: 3.22, end: 5.20 },
+          { start: 5.20, end: 7.10 },
+          { start: 7.10, end: 9.04 },
+        ];
+
+        const openLetters = [];
+        function buildOpenRow(el, text, row) {
+          let order = 0;
+          for (const ch of text) {
+            const span = document.createElement("span");
+            span.textContent = ch === " " ? "\u00A0" : ch;
+            el.appendChild(span);
+            if (ch !== " ") openLetters.push({ el: span, row, order });
+            order++;
+          }
+        }
+        buildOpenRow(openRow1, "DARI KODE", 0);
+
+        function updateOverlay(t) {
+          const fadeIn = smooth(0.10, 0.60, t);
+          const fadeOut = smooth(14.32, 14.95, t);
+          overlay.style.opacity = (fadeIn * (1 - fadeOut)).toFixed(4);
+
+          /* HUD and frame */
+          const hudIn = smooth(0.35, 0.95, t);
+          const hudOut = smooth(9.55, 10.05, t);
+          const hudOp = hudIn * (1 - hudOut);
+          hudTl.style.opacity = hudOp.toFixed(3);
+          hudTr.style.opacity = hudOp.toFixed(3);
+          hudBr.style.opacity = hudOp.toFixed(3);
+          frameEl.style.opacity = (smooth(0.30, 0.90, t) * (1 - smooth(9.65, 10.12, t))).toFixed(3);
+
+          /* Opening title */
+          const oOut = smooth(2.60, 3.04, t);
+          openBlock.style.transform = "translateY(calc(-52% - " + (oOut * 1.35).toFixed(3) + "vw))";
+
+          const kp = easeOut((t - 0.50) / 0.52);
+          openKicker.style.opacity = (kp * (1 - oOut)).toFixed(3);
+          openKicker.style.transform = "translateY(" + ((1 - kp) * 0.55).toFixed(3) + "vw)";
+
+          for (const L of openLetters) {
+            const p = easeOut((t - (0.74 + L.order * 0.046)) / 0.52);
+            L.el.style.opacity = (p * (1 - oOut)).toFixed(3);
+            L.el.style.transform = "translateY(" + ((1 - p) * 0.62).toFixed(3) + "em)";
+          }
+
+          const orow2 = easeOut((t - 1.02) / 0.68);
+          openRow2.style.opacity = (orow2 * (1 - oOut)).toFixed(3);
+          openRow2.style.transform =
+            "translateY(" + ((1 - orow2) * 135 - oOut * 125).toFixed(2) + "%)";
+
+          const orp = easeOut((t - 1.48) / 0.88);
+          openRule.style.opacity = (1 - oOut).toFixed(3);
+          openRule.style.transform = "scaleX(" + (orp * (1 - oOut)).toFixed(3) + ")";
+
+          const osp = easeOut((t - 1.78) / 0.58);
+          openSub.style.opacity = (osp * (1 - oOut)).toFixed(3);
+          openSub.style.transform = "translateY(" + ((1 - osp) * 0.4).toFixed(3) + "vw)";
+
+          /* Feature chapters */
+          let activeIdx = -1;
+          for (let i = 0; i < featureEls.length; i++) {
+            const f = FEATURES[i];
+            const enter = easeOut((t - (f.start - 0.02)) / 0.58);
+            const exit = smooth(f.end - 0.34, f.end, t);
+            const vis = enter * (1 - exit);
+            const x = (1 - enter) * 0.9 - exit * 0.65;
+            const y = (1 - enter) * 1.05 - exit * 0.72;
+            featureEls[i].style.opacity = vis.toFixed(3);
+            featureEls[i].style.transform =
+              "translate(" + x.toFixed(3) + "vw, calc(-56% + " + y.toFixed(3) + "vw))";
+            const barP = clamp01((t - (f.start + 0.25)) / (f.end - f.start - 0.55));
+            featureBars[i].style.transform = "scaleX(" + barP.toFixed(3) + ")";
+            if (t >= f.start && t < f.end) activeIdx = i;
+          }
+          const stepsOp = smooth(3.25, 3.72, t) * (1 - smooth(9.02, 9.32, t));
+          stepsEl.style.opacity = stepsOp.toFixed(3);
+          hudBl.style.opacity = (hudIn * (1 - stepsOp) * (1 - hudOut)).toFixed(3);
+          for (let i = 0; i < stepEls.length; i++) {
+            stepEls[i].classList.toggle("active", i === activeIdx);
+            stepEls[i].classList.toggle("done", t >= FEATURES[i].end);
+          }
+
+          /* Assembly caption */
+          const capIn = easeOut((t - 9.08) / 0.5);
+          const capOut = smooth(9.82, 10.12, t);
+          assembleEl.style.opacity = (capIn * (1 - capOut)).toFixed(3);
+          assembleEl.style.transform =
+            "translate(-50%, " + ((1 - capIn) * 0.55 - capOut * 0.4).toFixed(3) + "vw)";
+
+          /* Final tagline */
+          const tOut = smooth(12.92, 13.22, t);
+          const p1 = easeOut((t - 10.10) / 0.62);
+          const p2 = easeOut((t - 10.26) / 0.68);
+          tagLine1.style.opacity = (p1 * (1 - tOut)).toFixed(3);
+          tagLine1.style.transform =
+            "translateY(" + ((1 - p1) * 115 - tOut * 110).toFixed(2) + "%)";
+          tagLine2.style.opacity = (p2 * (1 - tOut)).toFixed(3);
+          tagLine2.style.transform =
+            "translateY(" + ((1 - p2) * 115 - tOut * 110).toFixed(2) + "%)";
+
+          const trp = easeOut((t - 10.60) / 0.72);
+          tagRule.style.opacity = (clamp01((t - 10.60) / 0.3) * (1 - tOut)).toFixed(3);
+          tagRule.style.transform = "scaleX(" + (trp * (1 - tOut)).toFixed(3) + ")";
+
+          /* Brand row */
+          const pb = easeOut((t - 10.80) / 0.75);
+          const pbLine = easeOut((t - 10.72) / 0.85);
+          brandRow.style.opacity = (pb * (1 - tOut)).toFixed(3);
+          brandWordmark.style.transform = "translateY(" + ((1 - pb) * 0.55).toFixed(3) + "vw)";
+          for (const line of brandLines) {
+            line.style.transform = "scaleX(" + (pbLine * (1 - tOut)).toFixed(3) + ")";
+          }
+          const ps = easeOut((t - 11.02) / 0.6);
+          brandSub.style.opacity = (ps * (1 - tOut)).toFixed(3);
+          brandSub.style.transform =
+            "translate(-50%, " + ((1 - ps) * 0.35 - tOut * 0.3).toFixed(3) + "vw)";
+
+          /* End card */
+          const hIn = easeOut((t - 13.24) / 0.52);
+          const hRule = easeOut((t - 13.40) / 0.44);
+          const hSub = easeOut((t - 13.56) / 0.44);
+          brandHero.style.opacity = hIn.toFixed(3);
+          brandHero.style.transform = "translate(-50%, " + ((1 - hIn) * 0.8).toFixed(3) + "vw)";
+          heroWord.style.transform = "scale(" + (0.972 + 0.028 * hIn).toFixed(4) + ")";
+          heroWord.style.letterSpacing = (0.072 + 0.022 * smooth(13.24, 14.5, t)).toFixed(4) + "em";
+          heroRule.style.transform = "scaleX(" + hRule.toFixed(3) + ")";
+          heroSub.style.opacity = hSub.toFixed(3);
+          heroSub.style.transform = "translateY(" + ((1 - hSub) * 0.35).toFixed(3) + "vw)";
+
+          /* Light flash overlay following the hero visual */
+          const lock = smooth(9.12, 10.28, t);
+          const flash =
+            0.34 * gauss(t, 2.82, 0.20) +
+            0.15 * gauss(t, 4.98, 0.15) +
+            0.15 * gauss(t, 6.90, 0.15) +
+            0.42 * gauss(t, 10.18, 0.20) +
+            0.12 * gauss(t, 13.56, 0.18);
+          flashEl.style.opacity = Math.min(0.5, Math.max(0, flash)).toFixed(3);
+          flashEl.style.left = lerp(69, 50, lock).toFixed(2) + "%";
+          flashEl.style.top = lerp(50, 36.3, lock).toFixed(2) + "%";
+        }
+
+        /* ============================================================
+           WebGL2 scene
+           ============================================================ */
+        const canvas = document.getElementById("scene");
+        const gl = canvas.getContext("webgl2", { antialias: false, alpha: false });
+        if (!gl) throw new Error("WebGL2 context could not be initialized");
+
+        function compile(type, src) {
+          const s = gl.createShader(type);
+          gl.shaderSource(s, src);
+          gl.compileShader(s);
+          if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+            throw new Error(gl.getShaderInfoLog(s) || "Shader compile error");
+          }
+          return s;
+        }
+        function link(vsSrc, fsSrc) {
+          const p = gl.createProgram();
+          gl.attachShader(p, compile(gl.VERTEX_SHADER, vsSrc));
+          gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fsSrc));
+          gl.linkProgram(p);
+          if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+            throw new Error(gl.getProgramInfoLog(p) || "Program link error");
+          }
+          return p;
+        }
+        function prog(vsSrc, fsSrc, uniformNames) {
+          const p = link(vsSrc, fsSrc);
+          const u = {};
+          for (const n of uniformNames) u[n] = gl.getUniformLocation(p, n);
+          return { prog: p, u };
+        }
+        function makeVAO(program, attrs) {
+          const vao = gl.createVertexArray();
+          gl.bindVertexArray(vao);
+          for (const a of attrs) {
+            const loc = gl.getAttribLocation(program, a.name);
+            if (loc < 0) continue;
+            const buf = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+            gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(a.data), gl.STATIC_DRAW);
+            gl.enableVertexAttribArray(loc);
+            gl.vertexAttribPointer(loc, a.size, gl.FLOAT, false, 0, 0);
+          }
+          return vao;
+        }
+
+        function perspective(fovRad, aspect, near, far) {
+          const f = 1.0 / Math.tan(fovRad / 2);
+          const nf = 1 / (near - far);
+          return new Float32Array([
+            f / aspect, 0, 0, 0,
+            0, f, 0, 0,
+            0, 0, (far + near) * nf, -1,
+            0, 0, 2 * far * near * nf, 0,
+          ]);
+        }
+        function lookAt(eye, target, up) {
+          let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
+          let zl = Math.hypot(zx, zy, zz) || 1;
+          zx /= zl; zy /= zl; zz /= zl;
+          let xx = up[1] * zz - up[2] * zy, xy = up[2] * zx - up[0] * zz, xz = up[0] * zy - up[1] * zx;
+          let xl = Math.hypot(xx, xy, xz) || 1;
+          xx /= xl; xy /= xl; xz /= xl;
+          const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+          return new Float32Array([
+            xx, yx, zx, 0,
+            xy, yy, zy, 0,
+            xz, yz, zz, 0,
+            -(xx * eye[0] + xy * eye[1] + xz * eye[2]),
+            -(yx * eye[0] + yy * eye[1] + yz * eye[2]),
+            -(zx * eye[0] + zy * eye[1] + zz * eye[2]),
+            1,
+          ]);
+        }
+        function mul4(a, b) {
+          const o = new Float32Array(16);
+          for (let c = 0; c < 4; c++) {
+            for (let r = 0; r < 4; r++) {
+              o[c * 4 + r] =
+                a[r] * b[c * 4] +
+                a[4 + r] * b[c * 4 + 1] +
+                a[8 + r] * b[c * 4 + 2] +
+                a[12 + r] * b[c * 4 + 3];
+            }
+          }
+          return o;
+        }
+        function m4RotX(a) {
+          const c = Math.cos(a), s = Math.sin(a);
+          return new Float32Array([1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, 0, 0, 0, 1]);
+        }
+        function m4RotY(a) {
+          const c = Math.cos(a), s = Math.sin(a);
+          return new Float32Array([c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, 0, 0, 0, 1]);
+        }
+        function m4RotZ(a) {
+          const c = Math.cos(a), s = Math.sin(a);
+          return new Float32Array([c, s, 0, 0, -s, c, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+        }
+        function m4Translate(x, y, z) {
+          return new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1]);
+        }
+        function m4Scale(sx, sy, sz) {
+          return new Float32Array([sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, sz, 0, 0, 0, 0, 1]);
+        }
+
+        /* ---------- palette ---------- */
+        const CYAN = [0.16, 0.82, 1.0];
+        const PINK = [1.0, 0.28, 0.62];
+        const AMBER = [1.0, 0.66, 0.26];
+        const CORE_A = [0.03, 0.20, 0.58];
+        const CORE_B = [0.36, 0.84, 1.0];
+
+        /* ---------- fullscreen triangle ---------- */
+        const FS_VS = `#version 300 es
+          out vec2 vUv;
+          void main() {
+            vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+            vUv = p * 0.5 + 0.5;
+            gl_Position = vec4(p, 0.0, 1.0);
+          }
+        `;
+        const emptyVAO = gl.createVertexArray();
+
+        /* ---------- noise texture for the background ---------- */
+        function makeNoiseTexture() {
+          const size = 256;
+          const rnd = mulberry32(424242);
+          function lattice(cells) {
+            const g = new Float32Array(cells * cells);
+            for (let i = 0; i < g.length; i++) g[i] = rnd();
+            return g;
+          }
+          function sample(lat, cells, x, y) {
+            const fx = x * cells, fy = y * cells;
+            const x0 = Math.floor(fx), y0 = Math.floor(fy);
+            let tx = fx - x0, ty = fy - y0;
+            tx = tx * tx * (3 - 2 * tx);
+            ty = ty * ty * (3 - 2 * ty);
+            const xa = ((x0 % cells) + cells) % cells, xb = (xa + 1) % cells;
+            const ya = ((y0 % cells) + cells) % cells, yb = (ya + 1) % cells;
+            const a = lat[ya * cells + xa], b = lat[ya * cells + xb];
+            const c = lat[yb * cells + xa], d = lat[yb * cells + xb];
+            const top = a + (b - a) * tx;
+            const bot = c + (d - c) * tx;
+            return top + (bot - top) * ty;
+          }
+          const lR = lattice(8), lG = lattice(16), lB = lattice(32);
+          const data = new Uint8Array(size * size * 4);
+          for (let y = 0; y < size; y++) {
+            for (let x = 0; x < size; x++) {
+              const u = x / size, v = y / size;
+              const r = sample(lR, 8, u, v) * 0.65 + sample(lG, 16, u, v) * 0.35;
+              const g = sample(lG, 16, u, v) * 0.6 + sample(lB, 32, u, v) * 0.4;
+              const b = sample(lR, 8, u + 0.37, v + 0.61) * 0.5 + sample(lB, 32, u, v) * 0.5;
+              const o = (y * size + x) * 4;
+              data[o] = Math.round(clamp01(r) * 255);
+              data[o + 1] = Math.round(clamp01(g) * 255);
+              data[o + 2] = Math.round(clamp01(b) * 255);
+              data[o + 3] = 255;
+            }
+          }
+          const tex = gl.createTexture();
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+          gl.bindTexture(gl.TEXTURE_2D, null);
+          return tex;
+        }
+        const noiseTex = makeNoiseTexture();
+
+        /* ---------- background shader ---------- */
+        const bgP = prog(
+          FS_VS,
+          `#version 300 es
+          precision highp float;
+          in vec2 vUv;
+          out vec4 fragColor;
+          uniform float uTime;
+          uniform float uAspect;
+          uniform vec2 uFocus;
+          uniform float uEnergy;
+          uniform sampler2D uNoise;
+
+          float hash(vec2 p) {
+            return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+          }
+          void main() {
+            vec2 uv = vUv;
+            float t = uTime;
+            float aspect = uAspect;
+
+            vec3 col = mix(vec3(0.012, 0.022, 0.060), vec3(0.004, 0.008, 0.022), smoothstep(0.0, 0.62, uv.y));
+            col = mix(col, vec3(0.010, 0.030, 0.070), smoothstep(0.55, 1.0, uv.y) * 0.55);
+
+            vec3 nz = texture(uNoise, vec2(uv.x * aspect * 0.52 + t * 0.008, uv.y * 0.85 + t * 0.004)).rgb;
+            vec3 nz2 = texture(uNoise, vec2(uv.x * aspect * 0.36 - t * 0.006, uv.y * 0.62 + 4.3)).rgb;
+
+            float yc1 = 0.66 + 0.085 * sin(uv.x * 4.6 + t * 0.24) + 0.038 * sin(uv.x * 10.5 - t * 0.38 + nz.g * 2.2);
+            float d1 = yc1 - uv.y;
+            float c1 = smoothstep(0.0, 0.018, d1) * exp(-max(d1, 0.0) * 6.2);
+            float streak1 = 0.30 + 1.05 * nz.r * (0.48 + 0.52 * sin(uv.x * 145.0 + nz.g * 11.0 + t * 0.65));
+            vec3 aCol1 = mix(vec3(0.06, 0.70, 0.92), vec3(0.35, 0.24, 0.95), smoothstep(0.02, 0.30, d1));
+            float env1 = smoothstep(0.28, 0.55, uv.x) * (1.0 - smoothstep(0.96, 1.0, uv.x));
+            col += aCol1 * c1 * clamp(streak1, 0.0, 1.35) * 0.28 * env1 * (0.75 + 0.35 * uEnergy);
+
+            float yc2 = 0.40 + 0.07 * sin(uv.x * 3.2 - t * 0.18 + 1.9) + 0.042 * sin(uv.x * 7.8 + t * 0.28 + nz2.b * 2.6);
+            float d2 = yc2 - uv.y;
+            float c2 = smoothstep(0.0, 0.02, d2) * exp(-max(d2, 0.0) * 7.2);
+            float streak2 = 0.25 + 1.0 * nz2.r * (0.45 + 0.55 * sin(uv.x * 120.0 - nz2.g * 10.0 - t * 0.52));
+            vec3 aCol2 = mix(vec3(0.10, 0.58, 0.88), vec3(0.82, 0.22, 0.62), smoothstep(0.02, 0.26, d2));
+            float env2 = smoothstep(0.34, 0.60, uv.x) * (1.0 - smoothstep(0.86, 0.99, uv.x));
+            col += aCol2 * c2 * clamp(streak2, 0.0, 1.2) * 0.18 * env2 * (0.7 + 0.3 * uEnergy);
+
+            vec2 q = vec2((uv.x - uFocus.x) * aspect, uv.y - uFocus.y);
+            float gd = dot(q, q);
+            col += vec3(0.05, 0.19, 0.42) * exp(-gd * 3.2) * 0.42;
+            col += vec3(0.22, 0.10, 0.40) * exp(-gd * 9.5) * 0.24;
+            col += vec3(0.04, 0.16, 0.28) * exp(-pow((uv.y - 0.33) * 7.0, 2.0)) * 0.16;
+
+            vec2 sp = vec2(uv.x * aspect * 24.0, uv.y * 16.0);
+            vec2 cell = floor(sp);
+            float h1 = hash(cell);
+            vec2 off = fract(sp) - 0.5 + (vec2(hash(cell + 3.7), hash(cell + 9.2)) - 0.5) * 0.7;
+            float star = step(0.94, h1) * (1.0 - smoothstep(0.0, 0.13, length(off)));
+            float tw = 0.55 + 0.45 * sin(t * 1.9 + h1 * 43.0);
+            col += vec3(0.72, 0.84, 1.0) * star * tw * (0.5 + 0.5 * uv.y) * 0.78;
+
+            vec2 gp = uv * vec2(aspect, 1.0) * 14.0;
+            vec2 gf = abs(fract(gp - 0.5) - 0.5) / max(fwidth(gp), vec2(1e-5));
+            float grid = 1.0 - clamp(min(gf.x, gf.y), 0.0, 1.0);
+            float gridEnv = smoothstep(0.02, 0.25, uv.x) * 0.05 + 0.02;
+            col += vec3(0.10, 0.32, 0.55) * grid * gridEnv * 0.4;
+
+            col *= 1.0 - 0.44 * dot(uv - 0.5, uv - 0.5);
+            fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+          }
+          `,
+          ["uTime", "uAspect", "uFocus", "uEnergy", "uNoise"]
+        );
+
+        /* ---------- blueprint floor ---------- */
+        const floorP = prog(
+          `#version 300 es
+          in vec2 aXZ;
+          uniform mat4 uViewProj;
+          uniform float uFloorY;
+          out vec3 vWorld;
+          void main() {
+            vWorld = vec3(aXZ.x, uFloorY, aXZ.y);
+            gl_Position = uViewProj * vec4(vWorld, 1.0);
+          }
+          `,
+          `#version 300 es
+          precision highp float;
+          in vec3 vWorld;
+          out vec4 fragColor;
+          uniform float uTime;
+          uniform vec3 uAccent;
+          uniform vec3 uAccent2;
+          uniform float uGain;
+
+          float gridLine(vec2 p, float scale) {
+            vec2 q = p * scale;
+            vec2 fw = fwidth(q);
+            vec2 g = abs(fract(q - 0.5) - 0.5) / max(fw, vec2(1e-5));
+            return 1.0 - clamp(min(g.x, g.y), 0.0, 1.0);
+          }
+          void main() {
+            vec2 xz = vWorld.xz;
+            float dist = length(xz);
+            float farFade = 1.0 - smoothstep(5.5, 27.0, dist);
+            float edgeX = 1.0 - smoothstep(28.0, 36.0, abs(xz.x));
+            float edgeZ = smoothstep(-35.0, -29.0, xz.y) * (1.0 - smoothstep(8.5, 12.0, xz.y));
+            float gain = farFade * edgeX * edgeZ * uGain;
+            if (gain <= 0.002) discard;
+            float major = gridLine(xz, 0.25);
+            float minor = gridLine(xz, 1.0);
+            float wave = 0.55 + 0.45 * sin(dist * 0.95 - uTime * 1.9);
+            vec3 col = mix(uAccent, uAccent2, smoothstep(1.0, 15.0, dist));
+            col *= (major * 0.72 + minor * 0.18) * wave;
+            col += uAccent * 0.05 * exp(-dist * dist * 0.03);
+            col *= gain;
+            fragColor = vec4(col, 1.0);
+          }
+          `,
+          ["uViewProj", "uFloorY", "uTime", "uAccent", "uAccent2", "uGain"]
+        );
+
+        /* ---------- rings and crystal core ---------- */
+        const meshP = prog(
+          `#version 300 es
+          in vec3 aPosition;
+          in vec3 aNormal;
+          in float aParam;
+          uniform mat4 uModel;
+          uniform mat4 uViewProj;
+          out vec3 vNormal;
+          out vec3 vWorld;
+          out float vParam;
+          void main() {
+            vec4 wp = uModel * vec4(aPosition, 1.0);
+            vWorld = wp.xyz;
+            vNormal = mat3(uModel) * aNormal;
+            vParam = aParam;
+            gl_Position = uViewProj * wp;
+          }
+          `,
+          `#version 300 es
+          precision highp float;
+          in vec3 vNormal;
+          in vec3 vWorld;
+          in float vParam;
+          out vec4 fragColor;
+          uniform vec3 uCamPos;
+          uniform vec3 uColorA;
+          uniform vec3 uColorB;
+          uniform float uTime;
+          uniform float uGlow;
+          uniform float uReveal;
+          uniform float uHead;
+          uniform float uSweep1;
+          uniform float uSweep2;
+          void main() {
+            if (vParam > uReveal + 0.0005) discard;
+            vec3 N = normalize(vNormal);
+            vec3 V = normalize(uCamPos - vWorld);
+            float ndv = max(dot(N, V), 0.0);
+            float hue = 0.5 + 0.5 * sin(vParam * 6.2831853 + uTime * 0.6 + vWorld.y * 1.2);
+            vec3 base = mix(uColorA, uColorB, 0.35 + 0.42 * hue);
+            vec3 L1 = normalize(vec3(0.55, 0.85, 0.55));
+            vec3 L2 = normalize(vec3(-0.70, 0.18, -0.45));
+            float d1 = max(dot(N, L1), 0.0);
+            float d2 = max(dot(N, L2), 0.0) * 0.38;
+            vec3 H1 = normalize(L1 + V);
+            float sp1 = max(dot(N, H1), 0.0);
+            float spec = pow(sp1, 86.0) * 1.35 + pow(sp1, 18.0) * 0.20;
+            vec3 H2 = normalize(normalize(vec3(-0.4, 0.7, 0.6)) + V);
+            spec += pow(max(dot(N, H2), 0.0), 48.0) * 0.25;
+            float fres = pow(1.0 - ndv, 2.4);
+            vec3 col = base * (0.15 + 0.82 * d1 + 0.28 * d2);
+            col += mix(vec3(0.92, 0.97, 1.0), uColorB, 0.35) * spec;
+            col += uColorB * fres * 0.72;
+            col += base * uGlow * (0.20 + 0.30 * fres);
+            float band = vWorld.x * 0.9 - vWorld.y * 0.45 + vWorld.z * 0.25;
+            float sw = exp(-pow((band - uSweep1) * 2.3, 2.0)) + 0.72 * exp(-pow((band - uSweep2) * 2.3, 2.0));
+            col += vec3(0.82, 0.94, 1.0) * sw * (0.18 + 0.82 * fres) * 0.42;
+            float head = exp(-pow((uReveal - vParam) * 22.0, 2.0)) * step(vParam, uReveal) * uHead;
+            col += mix(uColorB, vec3(1.0), 0.55) * head * 2.2;
+            fragColor = vec4(clamp(col, 0.0, 1.15), 1.0);
+          }
+          `,
+          ["uModel", "uViewProj", "uCamPos", "uColorA", "uColorB", "uTime", "uGlow", "uReveal", "uHead", "uSweep1", "uSweep2"]
+        );
+
+        /* ---------- additive point sprite shader ---------- */
+        const POINT_FS = `#version 300 es
+          precision highp float;
+          in vec3 vColor;
+          in float vAlpha;
+          out vec4 fragColor;
+          void main() {
+            vec2 c = gl_PointCoord - 0.5;
+            float d = length(c);
+            float a = 1.0 - smoothstep(0.08, 0.5, d);
+            fragColor = vec4(vColor * a * vAlpha, a * vAlpha);
+          }
+        `;
+
+        /* ---------- assembly particles ---------- */
+        const pointsP = prog(
+          `#version 300 es
+          in vec4 aSeed;
+          in vec2 aMeta;
+          uniform mat4 uModel;
+          uniform mat4 uViewProj;
+          uniform float uTime;
+          uniform float uAssemble;
+          uniform float uPointScale;
+          uniform float uAlpha;
+          uniform vec3 uColorA;
+          uniform vec3 uColorB;
+          out vec3 vColor;
+          out float vAlpha;
+          void main() {
+            float u = aSeed.x * 6.2831853;
+            float v = aSeed.y * 6.2831853;
+            float R = 0.86;
+            float tube = 0.05 + 0.085 * aSeed.z;
+            vec3 target = vec3((R + tube * cos(v)) * cos(u), tube * sin(v), (R + tube * cos(v)) * sin(u));
+
+            float ang = aSeed.z * 6.2831853 + aSeed.x * 1.7;
+            float elev = (aSeed.y - 0.5) * 2.2;
+            float rad = 1.15 + 2.7 * fract(aSeed.w * 7.31 + aSeed.y * 3.17);
+            vec3 dir = vec3(cos(ang) * cos(elev), sin(elev), sin(ang) * cos(elev));
+            vec3 start = dir * rad + vec3(0.4 * (aSeed.w - 0.5), 0.3 * (aSeed.z - 0.5), 0.5 * (aSeed.x - 0.5));
+
+            float local = clamp((uAssemble - aSeed.w * 0.26) / 0.74, 0.0, 1.0);
+            float e = local * local * (3.0 - 2.0 * local);
+            vec3 p = mix(start, target, e);
+            float sw = (1.0 - e) * (0.9 + 1.5 * aSeed.z) + uTime * 0.05;
+            float cs = cos(sw), sn = sin(sw);
+            p.xz = mat2(cs, -sn, sn, cs) * p.xz;
+            p.y += (1.0 - e) * 0.35 * sin(aSeed.x * 19.0 + uTime * 1.6);
+
+            vec4 wp = uModel * vec4(p, 1.0);
+            vec4 vp = uViewProj * wp;
+            gl_Position = vp;
+            float depth = max(0.6, vp.w);
+            float tw = 0.55 + 0.45 * sin(uTime * 8.0 + aSeed.x * 47.0 + aSeed.w * 19.0);
+            vAlpha = uAlpha * (0.35 + 0.65 * e) * tw;
+            vColor = mix(uColorA, uColorB, aMeta.y) * (0.7 + 1.3 * aSeed.z);
+            gl_PointSize = clamp(aMeta.x * uPointScale / depth, 1.0, 24.0);
+          }
+          `,
+          POINT_FS,
+          ["uModel", "uViewProj", "uTime", "uAssemble", "uPointScale", "uAlpha", "uColorA", "uColorB"]
+        );
+
+        /* ---------- ambient dust ---------- */
+        const dustP = prog(
+          `#version 300 es
+          in vec3 aPosition;
+          in float aSize;
+          in float aPhase;
+          in vec3 aColor;
+          uniform mat4 uViewProj;
+          uniform float uTime;
+          uniform float uPointScale;
+          uniform float uFade;
+          out vec3 vColor;
+          out float vAlpha;
+          void main() {
+            float ang = uTime * 0.04;
+            float c = cos(ang), s = sin(ang);
+            vec3 p = vec3(
+              c * aPosition.x - s * aPosition.z,
+              aPosition.y + 0.10 * sin(uTime * 0.35 + aPhase),
+              s * aPosition.x + c * aPosition.z
+            );
+            vec4 vp = uViewProj * vec4(p, 1.0);
+            gl_Position = vp;
+            float depth = max(0.6, vp.w);
+            float tw = 0.42 + 0.58 * (0.5 + 0.5 * sin(uTime * 1.5 + aPhase));
+            float dfade = smoothstep(1.2, 2.8, depth) * (1.0 - smoothstep(12.0, 22.0, depth));
+            vAlpha = tw * dfade * uFade;
+            vColor = aColor;
+            gl_PointSize = clamp(aSize * uPointScale / depth, 1.0, 14.0);
+          }
+          `,
+          POINT_FS,
+          ["uViewProj", "uTime", "uPointScale", "uFade"]
+        );
+
+        /* ---------- bloom and composite ---------- */
+        const brightP = prog(
+          FS_VS,
+          `#version 300 es
+          precision highp float;
+          in vec2 vUv;
+          out vec4 fragColor;
+          uniform sampler2D uScene;
+          uniform vec2 uStep;
+          uniform float uThreshold;
+          void main() {
+            vec3 c = texture(uScene, vUv + uStep * vec2(-1.0, -1.0)).rgb;
+            c += texture(uScene, vUv + uStep * vec2(1.0, -1.0)).rgb;
+            c += texture(uScene, vUv + uStep * vec2(-1.0, 1.0)).rgb;
+            c += texture(uScene, vUv + uStep * vec2(1.0, 1.0)).rgb;
+            c *= 0.25;
+            float br = max(c.r, max(c.g, c.b));
+            float w = smoothstep(uThreshold, uThreshold + 0.28, br);
+            fragColor = vec4(c * w, 1.0);
+          }
+          `,
+          ["uScene", "uStep", "uThreshold"]
+        );
+        const blurP = prog(
+          FS_VS,
+          `#version 300 es
+          precision highp float;
+          in vec2 vUv;
+          out vec4 fragColor;
+          uniform sampler2D uTex;
+          uniform vec2 uDir;
+          void main() {
+            vec3 c = texture(uTex, vUv).rgb * 0.2270270;
+            c += (texture(uTex, vUv + uDir * 1.3846154).rgb + texture(uTex, vUv - uDir * 1.3846154).rgb) * 0.3162162;
+            c += (texture(uTex, vUv + uDir * 3.2307692).rgb + texture(uTex, vUv - uDir * 3.2307692).rgb) * 0.0702703;
+            fragColor = vec4(c, 1.0);
+          }
+          `,
+          ["uTex", "uDir"]
+        );
+        const compP = prog(
+          FS_VS,
+          `#version 300 es
+          precision highp float;
+          in vec2 vUv;
+          out vec4 fragColor;
+          uniform sampler2D uScene;
+          uniform sampler2D uBloom;
+          uniform float uBloomStrength;
+          uniform float uFade;
+          uniform float uFrame;
+          uniform float uGrain;
+          float hash21(vec2 p) {
+            return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453123);
+          }
+          void main() {
+            vec2 uv = vUv;
+            vec2 dir = uv - 0.5;
+            float ca = dot(dir, dir) * 0.0036;
+            vec3 col;
+            col.r = texture(uScene, uv + dir * ca).r;
+            col.g = texture(uScene, uv).g;
+            col.b = texture(uScene, uv - dir * ca).b;
+            vec3 bloom = texture(uBloom, uv).rgb;
+            col += bloom * uBloomStrength;
+            col = col / (1.0 + col * 0.20);
+            vec2 vg = dir * vec2(1.0, 0.92);
+            float vig = 1.0 - smoothstep(0.30, 0.96, length(vg));
+            col *= mix(0.48, 1.0, vig);
+            float n = hash21(gl_FragCoord.xy + uFrame * 13.7) - 0.5;
+            col += n * uGrain;
+            col *= uFade;
+            fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+          }
+          `,
+          ["uScene", "uBloom", "uBloomStrength", "uFade", "uFrame", "uGrain"]
+        );
+
+        /* ============================================================
+           Geometry builders
+           ============================================================ */
+        const RING_R = 0.86;
+        const RING_TUBE = 0.085;
+
+        function buildTorus(R, r, N, M) {
+          const positions = [], normals = [], params = [];
+          function pt(u, v) {
+            const cu = Math.cos(u), su = Math.sin(u), cv = Math.cos(v), sv = Math.sin(v);
+            return {
+              p: [(R + r * cv) * cu, r * sv, (R + r * cv) * su],
+              n: [cv * cu, sv, cv * su],
+              param: u / TAU,
+            };
+          }
+          function push(q) {
+            positions.push(q.p[0], q.p[1], q.p[2]);
+            normals.push(q.n[0], q.n[1], q.n[2]);
+            params.push(q.param);
+          }
+          for (let i = 0; i < N; i++) {
+            const u0 = (i / N) * TAU, u1 = ((i + 1) / N) * TAU;
+            for (let j = 0; j < M; j++) {
+              const v0 = (j / M) * TAU, v1 = ((j + 1) / M) * TAU;
+              const a = pt(u0, v0), b = pt(u1, v0), c = pt(u1, v1), d = pt(u0, v1);
+              push(a); push(d); push(b);
+              push(b); push(d); push(c);
+            }
+          }
+          return { positions, normals, params, count: N * M * 6 };
+        }
+
+        function buildIco() {
+          const t = (1 + Math.sqrt(5)) / 2;
+          const verts = [
+            [-1, t, 0], [1, t, 0], [-1, -t, 0], [1, -t, 0],
+            [0, -1, t], [0, 1, t], [0, -1, -t], [0, 1, -t],
+            [t, 0, -1], [t, 0, 1], [-t, 0, -1], [-t, 0, 1],
+          ].map((v) => {
+            const l = Math.hypot(v[0], v[1], v[2]);
+            return [v[0] / l, v[1] / l, v[2] / l];
+          });
+          const baseFaces = [
+            [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+            [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+            [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+            [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
+          ];
+          const midCache = new Map();
+          function midpoint(a, b) {
+            const key = a < b ? a + "_" + b : b + "_" + a;
+            if (midCache.has(key)) return midCache.get(key);
+            const va = verts[a], vb = verts[b];
+            const m = [va[0] + vb[0], va[1] + vb[1], va[2] + vb[2]];
+            const l = Math.hypot(m[0], m[1], m[2]);
+            verts.push([m[0] / l, m[1] / l, m[2] / l]);
+            const idx = verts.length - 1;
+            midCache.set(key, idx);
+            return idx;
+          }
+          const faces = [];
+          for (const f of baseFaces) {
+            const ab = midpoint(f[0], f[1]);
+            const bc = midpoint(f[1], f[2]);
+            const ca = midpoint(f[2], f[0]);
+            faces.push([f[0], ab, ca], [ab, f[1], bc], [ca, bc, f[2]], [ab, bc, ca]);
+          }
+          const positions = [], normals = [], params = [];
+          for (const f of faces) {
+            const a = verts[f[0]], b = verts[f[1]], c = verts[f[2]];
+            const e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            const e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let n = [
+              e1[1] * e2[2] - e1[2] * e2[1],
+              e1[2] * e2[0] - e1[0] * e2[2],
+              e1[0] * e2[1] - e1[1] * e2[0],
+            ];
+            const nl = Math.hypot(n[0], n[1], n[2]) || 1;
+            n = [n[0] / nl, n[1] / nl, n[2] / nl];
+            const cx = (a[0] + b[0] + c[0]) / 3;
+            const cy = (a[1] + b[1] + c[1]) / 3;
+            const cz = (a[2] + b[2] + c[2]) / 3;
+            if (n[0] * cx + n[1] * cy + n[2] * cz < 0) n = [-n[0], -n[1], -n[2]];
+            for (const v of [a, b, c]) {
+              positions.push(v[0], v[1], v[2]);
+              normals.push(n[0], n[1], n[2]);
+              params.push(0.0);
+            }
+          }
+          return { positions, normals, params, count: faces.length * 3 };
+        }
+
+        function buildStream(count) {
+          const rnd = mulberry32(771207);
+          const seeds = [], meta = [];
+          for (let i = 0; i < count; i++) {
+            seeds.push(rnd(), rnd(), rnd(), rnd());
+            const size = 0.035 + rnd() * 0.07;
+            const colorMix = Math.pow(rnd(), 1.3);
+            meta.push(size, colorMix);
+          }
+          return { seeds, meta, count };
+        }
+
+        function buildDust(count) {
+          const rnd = mulberry32(881127);
+          const positions = [], sizes = [], phases = [], colors = [];
+          const palette = [
+            [0.45, 0.72, 1.0],
+            [1.0, 0.55, 0.82],
+            [1.0, 0.80, 0.52],
+            [0.66, 0.76, 1.0],
+          ];
+          for (let i = 0; i < count; i++) {
+            const radius = 2.2 + rnd() * 7.4;
+            const theta = rnd() * TAU;
+            const y = (rnd() * 2 - 1) * 0.55 * radius;
+            const h = Math.sqrt(Math.max(0, radius * radius - y * y));
+            positions.push(Math.cos(theta) * h, y, Math.sin(theta) * h);
+            sizes.push(0.022 + rnd() * 0.036);
+            phases.push(rnd() * TAU);
+            const c = palette[Math.floor(rnd() * palette.length)];
+            colors.push(c[0] * 0.72, c[1] * 0.72, c[2] * 0.72);
+          }
+          return { positions, sizes, phases, colors, count };
+        }
+
+        const torusGeo = buildTorus(RING_R, RING_TUBE, 220, 28);
+        const torusVAO = makeVAO(meshP.prog, [
+          { name: "aPosition", data: torusGeo.positions, size: 3 },
+          { name: "aNormal", data: torusGeo.normals, size: 3 },
+          { name: "aParam", data: torusGeo.params, size: 1 },
+        ]);
+        const icoGeo = buildIco();
+        const coreVAO = makeVAO(meshP.prog, [
+          { name: "aPosition", data: icoGeo.positions, size: 3 },
+          { name: "aNormal", data: icoGeo.normals, size: 3 },
+          { name: "aParam", data: icoGeo.params, size: 1 },
+        ]);
+        const floorVAO = makeVAO(floorP.prog, [
+          { name: "aXZ", data: [-36, -34, 36, -34, -36, 12, 36, -34, 36, 12, -36, 12], size: 2 },
+        ]);
+        const PARTICLE_COUNT = 1600;
+        const streamGeo = buildStream(PARTICLE_COUNT);
+        const streamVAO = makeVAO(pointsP.prog, [
+          { name: "aSeed", data: streamGeo.seeds, size: 4 },
+          { name: "aMeta", data: streamGeo.meta, size: 2 },
+        ]);
+        const DUST_COUNT = 280;
+        const dustGeo = buildDust(DUST_COUNT);
+        const dustVAO = makeVAO(dustP.prog, [
+          { name: "aPosition", data: dustGeo.positions, size: 3 },
+          { name: "aSize", data: dustGeo.sizes, size: 1 },
+          { name: "aPhase", data: dustGeo.phases, size: 1 },
+          { name: "aColor", data: dustGeo.colors, size: 3 },
+        ]);
+
+        const windowTargets = { w: 0, h: 0, scene: null, bloomA: null, bloomB: null };
+        function makeTarget(w, h, withDepth) {
+          const tex = gl.createTexture();
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          const fbo = gl.createFramebuffer();
+          gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+          let rb = null;
+          if (withDepth) {
+            rb = gl.createRenderbuffer();
+            gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+            gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
+            gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rb);
+          }
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          return { tex, fbo, rb, w, h };
+        }
+        function destroyTarget(t) {
+          if (!t) return;
+          gl.deleteFramebuffer(t.fbo);
+          gl.deleteTexture(t.tex);
+          if (t.rb) gl.deleteRenderbuffer(t.rb);
+        }
+        function ensureTargets(w, h) {
+          if (windowTargets.scene && windowTargets.w === w && windowTargets.h === h) return;
+          if (windowTargets.scene) {
+            destroyTarget(windowTargets.scene);
+            destroyTarget(windowTargets.bloomA);
+            destroyTarget(windowTargets.bloomB);
+          }
+          windowTargets.scene = makeTarget(w, h, true);
+          const bqW = Math.max(1, Math.floor(w / 4));
+          const bqH = Math.max(1, Math.floor(h / 4));
+          windowTargets.bloomA = makeTarget(bqW, bqH, false);
+          windowTargets.bloomB = makeTarget(bqW, bqH, false);
+          windowTargets.w = w;
+          windowTargets.h = h;
+          windowTargets.bqW = bqW;
+          windowTargets.bqH = bqH;
+        }
+
+        function fullscreen(p, target, w, h, setup) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, target ? target.fbo : null);
+          gl.viewport(0, 0, w, h);
+          gl.disable(gl.DEPTH_TEST);
+          gl.disable(gl.BLEND);
+          gl.depthMask(false);
+          gl.useProgram(p.prog);
+          gl.bindVertexArray(emptyVAO);
+          setup(p.u);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+        }
+        function bindTex(unit, tex, loc) {
+          gl.activeTexture(gl.TEXTURE0 + unit);
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          gl.uniform1i(loc, unit);
+        }
+
+        /* ============================================================
+           Orbit cast
+           ============================================================ */
+        const RING_DEFS = [
+          { az: 0.0, alpha: 1.02, colorA: [0.02, 0.44, 0.94], colorB: [0.28, 0.88, 1.0], dir: 1.0, phase: 0.35, spin: 0.55 },
+          { az: TAU / 3, alpha: 1.02, colorA: [0.84, 0.10, 0.48], colorB: [1.0, 0.48, 0.78], dir: -1.0, phase: 2.55, spin: 1.25 },
+          { az: (2 * TAU) / 3, alpha: 1.02, colorA: [0.88, 0.34, 0.06], colorB: [1.0, 0.76, 0.34], dir: 1.0, phase: 4.55, spin: 1.95 },
+        ];
+        const RING_TILT = RING_DEFS.map((d) => mul4(m4RotY(d.az), m4RotX(d.alpha)));
+
+        function renderFrame(frame, fps) {
+          const width = Math.max(16, window.innerWidth);
+          const height = Math.max(16, window.innerHeight);
+          if (canvas.width !== width || canvas.height !== height) {
+            canvas.width = width;
+            canvas.height = height;
+          }
+          ensureTargets(width, height);
+          const t = frame / Math.max(1, fps);
+          const aspect = width / height;
+
+          /* ---- timeline state ---- */
+          const lock = smooth(9.12, 10.28, t);
+          const expand = smooth(2.68, 4.15, t);
+          const orbitR = 0.82 * expand * (1 - lock);
+          const objScale = 1.0 - 0.25 * lock + 0.03 * gauss(t, 10.22, 0.26) + 0.015 * gauss(t, 13.56, 0.25);
+          const gRot = 0.10 * t + 0.03 * Math.sin(t * 0.33);
+
+          const target = [-1.58 * (1 - lock), -0.66 * lock, 0.0];
+          const dist = 7.40 - 0.20 * lock + 0.035 * Math.sin(t * 0.24 + 0.6);
+          const camAz = 0.05 * Math.sin(t * 0.27 + 0.4) - 0.03 * (1 - lock);
+          const camY = 0.96 + 0.22 * (1 - lock) + 0.04 * Math.sin(t * 0.31);
+          const eye = [
+            target[0] + Math.sin(camAz) * dist,
+            target[1] + camY,
+            target[2] + Math.cos(camAz) * dist,
+          ];
+          const view = lookAt(eye, target, [0, 1, 0]);
+          const proj = perspective(FOV, aspect, 0.1, 80.0);
+          const viewProj = mul4(proj, view);
+          const pointScale = (1.0 / Math.tan(FOV / 2)) * height * 0.5;
+
+          /* ---- ring models ---- */
+          const ringModels = [];
+          for (let i = 0; i < RING_DEFS.length; i++) {
+            const def = RING_DEFS[i];
+            const base = mul4(m4RotY(gRot), RING_TILT[i]);
+            const ang = def.dir * 0.56 * t + def.phase;
+            const centerRot = mul4(base, m4RotY(ang));
+            const cx = centerRot[0] * orbitR;
+            const cy = centerRot[1] * orbitR;
+            const cz = centerRot[2] * orbitR;
+            const wobbleAmp = 0.10 * (1 - lock);
+            const wobble = m4RotZ(wobbleAmp * Math.sin(t * 0.75 + i * 1.9));
+            const orient = mul4(base, mul4(m4RotY(ang + def.spin * 0.45), wobble));
+            const model = mul4(
+              mul4(m4Translate(cx * objScale, cy * objScale, cz * objScale), orient),
+              m4Scale(objScale, objScale, objScale)
+            );
+            ringModels.push(model);
+          }
+
+          const reveal = [smooth(1.95, 2.78, t), smooth(4.58, 5.26, t), smooth(6.48, 7.18, t)];
+          const baseGlow = [0.30, 0.27, 0.27];
+          const pulsePeak = [2.82, 4.98, 6.90];
+          const glowPulse = [0.58, 0.66, 0.66];
+          const secondPulseAt = [3.84, 6.04, 7.94];
+          const ringGlow = [];
+          for (let i = 0; i < 3; i++) {
+            let g = baseGlow[i] + glowPulse[i] * gauss(t, pulsePeak[i], 0.26);
+            g += 0.14 * gauss(t, secondPulseAt[i], 0.34);
+            g += 0.22 * gauss(t, 10.18, 0.28) + 0.14 * gauss(t, 13.56, 0.26);
+            g += 0.05 * Math.sin(t * 2.1 + i * 2.0);
+            ringGlow.push(g);
+          }
+
+          const coreIn = smooth(2.68, 3.08, t);
+          const corePulse = 1.0 + 0.12 * gauss(t, 10.17, 0.22) + 0.06 * gauss(t, 13.56, 0.24);
+          const coreScale = 0.35 * objScale * (0.22 + 0.78 * coreIn) * corePulse;
+          const coreModel = mul4(
+            mul4(m4RotY(0.34 * t + 0.45), m4RotX(0.42 + 0.16 * Math.sin(t * 0.45))),
+            m4Scale(coreScale, coreScale, coreScale)
+          );
+          const coreGlow =
+            coreIn *
+            (0.26 + 0.58 * gauss(t, 2.90, 0.24) + 0.25 * gauss(t, 10.18, 0.24) + 0.10 * gauss(t, 13.56, 0.25) + 0.20 * lock);
+
+          const particleAlpha = smooth(0.22, 0.85, t) * (1.0 - smooth(2.54, 3.04, t));
+          const assemble = smooth(0.32, 2.55, t);
+          const dustFade = smooth(0.28, 1.35, t) * (0.92 - 0.34 * lock);
+
+          const sweep1 = -5.2 + 10.4 * smooth(3.0, 7.4, t);
+          const sweep2 = -5.2 + 10.4 * smooth(9.3, 11.9, t);
+          const floorGain = clamp01(
+            (0.48 * smooth(0.45, 1.9, t) + 0.07 * gauss(t, 2.86, 0.35) + 0.05 * gauss(t, 10.18, 0.3)) *
+              (1.0 - 0.64 * lock) +
+              0.04
+          );
+
+          const compFade = smooth(0.0, 0.58, t) * (1.0 - smooth(14.32, 14.95, t));
+          const bloomStrength =
+            0.58 +
+            0.14 * lock +
+            0.34 * gauss(t, 2.83, 0.22) +
+            0.26 * gauss(t, 4.98, 0.18) +
+            0.26 * gauss(t, 6.90, 0.18) +
+            0.30 * gauss(t, 10.18, 0.22) +
+            0.12 * gauss(t, 13.56, 0.22);
+          const energy = 0.68 + 0.28 * expand + 0.18 * gauss(t, 10.18, 0.24) - 0.10 * lock;
+
+          /* ---- render scene to FBO ---- */
+          const T = windowTargets;
+          gl.bindFramebuffer(gl.FRAMEBUFFER, T.scene.fbo);
+          gl.viewport(0, 0, width, height);
+          gl.disable(gl.BLEND);
+          gl.depthMask(true);
+          gl.clearColor(0, 0, 0, 1);
+          gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+          gl.disable(gl.DEPTH_TEST);
+          gl.depthMask(false);
+          gl.useProgram(bgP.prog);
+          gl.bindVertexArray(emptyVAO);
+          gl.uniform1f(bgP.u.uTime, t);
+          gl.uniform1f(bgP.u.uAspect, aspect);
+          gl.uniform2f(bgP.u.uFocus, lerp(0.685, 0.5, lock), lerp(0.5, 0.363, lock));
+          gl.uniform1f(bgP.u.uEnergy, energy);
+          bindTex(0, noiseTex, bgP.u.uNoise);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+          if (floorGain > 0.002) {
+            gl.enable(gl.BLEND);
+            gl.blendFunc(gl.ONE, gl.ONE);
+            gl.disable(gl.DEPTH_TEST);
+            gl.depthMask(false);
+            gl.useProgram(floorP.prog);
+            gl.bindVertexArray(floorVAO);
+            gl.uniformMatrix4fv(floorP.u.uViewProj, false, viewProj);
+            gl.uniform1f(floorP.u.uFloorY, -1.62);
+            gl.uniform1f(floorP.u.uTime, t);
+            gl.uniform3fv(floorP.u.uAccent, CYAN);
+            gl.uniform3fv(floorP.u.uAccent2, PINK);
+            gl.uniform1f(floorP.u.uGain, floorGain);
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
+          }
+
+          gl.disable(gl.BLEND);
+          gl.enable(gl.DEPTH_TEST);
+          gl.depthFunc(gl.LESS);
+          gl.depthMask(true);
+          gl.useProgram(meshP.prog);
+          gl.uniformMatrix4fv(meshP.u.uViewProj, false, viewProj);
+          gl.uniform3fv(meshP.u.uCamPos, eye);
+          gl.uniform1f(meshP.u.uTime, t);
+          gl.uniform1f(meshP.u.uSweep1, sweep1);
+          gl.uniform1f(meshP.u.uSweep2, sweep2);
+
+          function drawMesh(vao, count, model, colorA, colorB, glow, rev, head) {
+            gl.uniformMatrix4fv(meshP.u.uModel, false, model);
+            gl.uniform3fv(meshP.u.uColorA, colorA);
+            gl.uniform3fv(meshP.u.uColorB, colorB);
+            gl.uniform1f(meshP.u.uGlow, glow);
+            gl.uniform1f(meshP.u.uReveal, rev);
+            gl.uniform1f(meshP.u.uHead, head);
+            gl.bindVertexArray(vao);
+            gl.drawArrays(gl.TRIANGLES, 0, count);
+          }
+
+          if (coreIn > 0.001) {
+            drawMesh(coreVAO, icoGeo.count, coreModel, CORE_A, CORE_B, coreGlow, 1.0, 0.0);
+          }
+          for (let i = 0; i < 3; i++) {
+            if (reveal[i] <= 0.0015) continue;
+            const head = 1.0 - smooth(0.96, 1.0, reveal[i]);
+            drawMesh(
+              torusVAO,
+              torusGeo.count,
+              ringModels[i],
+              RING_DEFS[i].colorA,
+              RING_DEFS[i].colorB,
+              ringGlow[i],
+              reveal[i],
+              head
+            );
+          }
+
+          /* ---- additive particles ---- */
+          gl.enable(gl.BLEND);
+          gl.blendFunc(gl.ONE, gl.ONE);
+          gl.depthMask(false);
+          gl.enable(gl.DEPTH_TEST);
+
+          if (particleAlpha > 0.002) {
+            gl.useProgram(pointsP.prog);
+            gl.bindVertexArray(streamVAO);
+            gl.uniformMatrix4fv(pointsP.u.uModel, false, ringModels[0]);
+            gl.uniformMatrix4fv(pointsP.u.uViewProj, false, viewProj);
+            gl.uniform1f(pointsP.u.uTime, t);
+            gl.uniform1f(pointsP.u.uAssemble, assemble);
+            gl.uniform1f(pointsP.u.uPointScale, pointScale);
+            gl.uniform1f(pointsP.u.uAlpha, particleAlpha);
+            gl.uniform3fv(pointsP.u.uColorA, [0.10, 0.60, 1.0]);
+            gl.uniform3fv(pointsP.u.uColorB, [0.72, 0.96, 1.0]);
+            gl.drawArrays(gl.POINTS, 0, PARTICLE_COUNT);
+          }
+
+          if (dustFade > 0.002) {
+            gl.useProgram(dustP.prog);
+            gl.bindVertexArray(dustVAO);
+            gl.uniformMatrix4fv(dustP.u.uViewProj, false, viewProj);
+            gl.uniform1f(dustP.u.uTime, t);
+            gl.uniform1f(dustP.u.uPointScale, pointScale);
+            gl.uniform1f(dustP.u.uFade, dustFade);
+            gl.drawArrays(gl.POINTS, 0, DUST_COUNT);
+          }
+
+          /* ---- bloom chain and composite ---- */
+          fullscreen(brightP, T.bloomA, T.bqW, T.bqH, (u) => {
+            bindTex(0, T.scene.tex, u.uScene);
+            gl.uniform2f(u.uStep, 0.5 / T.bqW, 0.5 / T.bqH);
+            gl.uniform1f(u.uThreshold, 0.58);
+          });
+          fullscreen(blurP, T.bloomB, T.bqW, T.bqH, (u) => {
+            bindTex(0, T.bloomA.tex, u.uTex);
+            gl.uniform2f(u.uDir, 1.25 / T.bqW, 0.0);
+          });
+          fullscreen(blurP, T.bloomA, T.bqW, T.bqH, (u) => {
+            bindTex(0, T.bloomB.tex, u.uTex);
+            gl.uniform2f(u.uDir, 0.0, 1.25 / T.bqH);
+          });
+          fullscreen(compP, null, width, height, (u) => {
+            bindTex(0, T.scene.tex, u.uScene);
+            bindTex(1, T.bloomA.tex, u.uBloom);
+            gl.uniform1f(u.uBloomStrength, bloomStrength);
+            gl.uniform1f(u.uFade, compFade);
+            gl.uniform1f(u.uFrame, frame);
+            gl.uniform1f(u.uGrain, 0.026);
+          });
+
+          updateOverlay(t);
+        }
+
+        updateOverlay(0);
+        renderFrame(0, 30);
+
+        if (window.__RENDER_BRIDGE__) {
+          window.__RENDER_BRIDGE__.register({
+            gl,
+            onSeekFrame(frame, fps) {
+              renderFrame(frame, fps);
+            },
+          });
+        }
+      })();
+    </script>
+  </body>
+</html>
