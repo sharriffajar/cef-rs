@@ -16,10 +16,14 @@ Deterministic, AI-first headless video renderer for Three.js, WebGL2, and Remoti
 
 ## Scope
 
-- **CPU default (ANGLE SwiftShader):** Linux `x86_64` headless (`Ubuntu 24.04 LTS`, zero X11/Xvfb required). Supports vanilla Three.js / WebGL2 scenes via `window.__RENDER_BRIDGE__` and Remotion compositions via `js-bridge/remotion-adapter.js` (`delayRender`/`continueRender` handle draining).
+- **CPU default (ANGLE SwiftShader):** deterministic headless rendering on Linux `x86_64`, Linux `ARM64`, Windows `x86_64`, and macOS Apple Silicon (`arm64`). Supports vanilla Three.js / WebGL2 scenes via `window.__RENDER_BRIDGE__` and Remotion compositions via `js-bridge/remotion-adapter.js` (`delayRender`/`continueRender` handle draining).
 - **GPU-ready architecture:** Hardware WebGL backends (`gpu-vulkan`, `gpu-egl`, `gpu-d3d11`, `gpu-metal`) with multi-vendor hardware H.264 auto-probe and safe `libx264` fallback in `ffmpeg_pipe`.
 
-## Quick Start (Prebuilt Release)
+## Installation (Prebuilt Release v0.2.0)
+
+All archives are attached to the [`v0.2.0` GitHub Release](https://github.com/sharriffajar/cef-rs/releases/tag/v0.2.0). Each archive contains `cef-rs-renderer`, `cef-rs-worker`, `js-bridge/`, `scripts/`, `assets/icon.svg`, `README.md`, and `LICENSE`.
+
+### Linux x86_64
 
 ```bash
 # 1. Install runtime libraries + system FFmpeg (Ubuntu 24.04 LTS)
@@ -29,20 +33,118 @@ sudo apt-get update && sudo apt-get install -y \
   libxcb1 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
   libpango-1.0-0 libcairo2 fontconfig fonts-liberation ffmpeg
 
-# 2. Extract the GitHub Release archive
-tar -xzf cef-rs-renderer-linux-x86_64.tar.gz
+# 2. Download and extract the v0.2.0 prebuilt release
+curl -fLO https://github.com/sharriffajar/cef-rs/releases/download/v0.2.0/cef-rs-linux-x86_64.tar.gz
+tar -xzf cef-rs-linux-x86_64.tar.gz
 cd cef-rs-renderer
 
-# 3. Download non-proprietary CEF binaries (once)
-chmod +x scripts/download-cef.sh
-./scripts/download-cef.sh .cef/linux64
-export CEF_PATH="$(pwd)/.cef/linux64"
+# 3. Download the pinned CEF runtime into .cef/linux64 (auto-detected)
+./scripts/download-cef.sh
 
-# 4. Verify environment
-./cef-rs-renderer doctor --cef-dir "$CEF_PATH" --json
+# 4. Verify the environment
+./cef-rs-renderer doctor --json
 ```
 
 On Ubuntu 22.04 LTS, replace `libasound2t64` with `libasound2`.
+
+### Linux ARM64
+
+```bash
+# 1. Install runtime libraries + system FFmpeg (Ubuntu 24.04 ARM64)
+sudo apt-get update && sudo apt-get install -y \
+  libnss3 libnspr4 libdbus-1-3 libatk1.0-0 libatk-bridge2.0-0 libcups2 \
+  libdrm2 libgbm1 libasound2t64 libxkbcommon0 libx11-6 libx11-xcb1 \
+  libxcb1 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
+  libpango-1.0-0 libcairo2 fontconfig fonts-liberation ffmpeg
+
+# 2. Download and extract the v0.2.0 prebuilt release
+curl -fLO https://github.com/sharriffajar/cef-rs/releases/download/v0.2.0/cef-rs-linux-arm64.tar.gz
+tar -xzf cef-rs-linux-arm64.tar.gz
+cd cef-rs-renderer
+
+# 3. Download the pinned CEF runtime into .cef/linuxarm64 (auto-detected)
+./scripts/download-cef.sh
+
+# 4. Verify the environment
+./cef-rs-renderer doctor --json
+```
+
+### Windows x86_64
+
+Run these commands in PowerShell:
+
+```powershell
+# 1. Ensure ffmpeg.exe is available in PATH (then open a new terminal)
+winget install --id Gyan.FFmpeg -e
+ffmpeg -version
+
+# 2. Download and extract the v0.2.0 prebuilt release
+Invoke-WebRequest -Uri "https://github.com/sharriffajar/cef-rs/releases/download/v0.2.0/cef-rs-windows-x86_64.zip" -OutFile "cef-rs-windows-x86_64.zip"
+Expand-Archive -Path "cef-rs-windows-x86_64.zip" -DestinationPath "cef-rs-v0.2.0" -Force
+cd cef-rs-v0.2.0
+
+# 3. Download CEF (windows64) into .\cef-runtime
+.\scripts\download-cef.ps1
+
+# 4. Point CEF_PATH at the runtime and add it to PATH
+$env:CEF_PATH = (Resolve-Path ".\cef-runtime").Path
+$env:Path = "$env:CEF_PATH;$env:Path"
+
+# 5. Verify the environment
+.\cef-rs-renderer.exe doctor --json
+```
+
+Notes:
+- If you prefer not to modify `PATH`, set `CEF_PATH` to the directory containing `libcef.dll` (for example `.\cef-runtime`) or place `libcef.dll` and the CEF resources next to `cef-rs-worker.exe`.
+- `doctor --json` runs 256x256 active hardware probes and auto-detects `h264_amf`, `h264_nvenc`, or `h264_qsv` when available, otherwise falls back cleanly to `libx264`. Rendering supports ANGLE D3D11 (`gpu-d3d11`), Vulkan (`gpu-vulkan`), and SwiftShader (`cpu-swiftshader`).
+
+### macOS (Apple Silicon / ARM64)
+
+```bash
+# 1. Install FFmpeg
+brew install ffmpeg
+
+# 2. Download and extract the v0.2.0 prebuilt release
+curl -fLO https://github.com/sharriffajar/cef-rs/releases/download/v0.2.0/cef-rs-macos-arm64.tar.gz
+tar -xzf cef-rs-macos-arm64.tar.gz
+cd cef-rs-renderer
+
+# 3. Download the pinned CEF runtime into .cef/macosarm64 (auto-detected)
+./scripts/download-cef.sh
+
+# 4. Verify the environment
+./cef-rs-renderer doctor --json
+```
+
+`doctor --json` verifies the `Chromium Embedded Framework.framework`, probes `h264_videotoolbox` with a 256x256 active encode, and reports Metal (`gpu-metal`) / SwiftShader (`cpu-swiftshader`) backend readiness on Apple Silicon.
+
+### Quick Start: Render `test-scene.html`
+
+Run from the extracted `cef-rs-renderer` directory (the archive root on Windows) after completing the setup above.
+
+Linux / macOS:
+
+```bash
+mkdir -p out
+./cef-rs-renderer render \
+  --allow-file-root "$PWD/js-bridge" \
+  --url "file://$PWD/js-bridge/test-scene.html" \
+  --width 1280 --height 720 --fps 30 --total-frames 60 \
+  --workers 2 --output out/test-scene.mp4 \
+  --progress-format none --overwrite --json
+```
+
+Windows (PowerShell):
+
+```powershell
+New-Item -ItemType Directory -Force out | Out-Null
+.\cef-rs-renderer.exe render `
+  --allow-file-root "$PWD\js-bridge" `
+  --url "file:///$($PWD.Path.Replace('\','/'))/js-bridge/test-scene.html" `
+  --width 1280 --height 720 --fps 30 --total-frames 60 `
+  --workers 2 --output "out\test-scene.mp4" `
+  --progress-format none --overwrite --json
+```
 
 ## Build from Source
 
@@ -68,13 +170,13 @@ cargo test --release -p cef-rs-worker
 
 | Target | CI runner | Release archive | CEF download | CEF runtime & render backends |
 |---|---|---|---|---|
-| Linux x86_64 (`x86_64-unknown-linux-gnu`) | `ubuntu-latest` | `cef-rs-linux-x86_64.tar.gz` | `./scripts/download-cef.sh .cef/linux64` | `libcef.so`; `cpu-swiftshader`, `gpu-vulkan`, `gpu-egl` |
-| Linux ARM64 (`aarch64-unknown-linux-gnu`) | `ubuntu-24.04-arm` | `cef-rs-linux-arm64.tar.gz` | `./scripts/download-cef.sh .cef/linuxarm64` | `libcef.so`; `cpu-swiftshader`, `gpu-vulkan`, `gpu-egl` |
-| Windows x86_64 (`x86_64-pc-windows-msvc`) | `windows-latest` | `cef-rs-windows-x86_64.zip` | `pwsh ./scripts/download-cef.ps1 -TargetDir .cef/windows64` | `libcef.dll`; `gpu-d3d11` (ANGLE D3D11), `gpu-vulkan`, `cpu-swiftshader` |
-| macOS Apple Silicon (`aarch64-apple-darwin`) | `macos-latest` | `cef-rs-macos-arm64.tar.gz` | `./scripts/download-cef.sh .cef/macosarm64` | `Chromium Embedded Framework.framework`; `gpu-metal` (ANGLE Metal), `cpu-swiftshader` |
+| Linux x86_64 (`x86_64-unknown-linux-gnu`) | `ubuntu-latest` | `cef-rs-linux-x86_64.tar.gz` | `./scripts/download-cef.sh` (auto-detects `.cef/linux64`) | `libcef.so`; `cpu-swiftshader`, `gpu-vulkan`, `gpu-egl` |
+| Linux ARM64 (`aarch64-unknown-linux-gnu`) | `ubuntu-24.04-arm` | `cef-rs-linux-arm64.tar.gz` | `./scripts/download-cef.sh` (auto-detects `.cef/linuxarm64`) | `libcef.so`; `cpu-swiftshader`, `gpu-vulkan`, `gpu-egl` |
+| Windows x86_64 (`x86_64-pc-windows-msvc`) | `windows-latest` | `cef-rs-windows-x86_64.zip` | `.\scripts\download-cef.ps1` (defaults to `.\cef-runtime`) | `libcef.dll`; `gpu-d3d11` (ANGLE D3D11), `gpu-vulkan`, `cpu-swiftshader` |
+| macOS Apple Silicon (`aarch64-apple-darwin`) | `macos-latest` | `cef-rs-macos-arm64.tar.gz` | `./scripts/download-cef.sh` (auto-detects `.cef/macosarm64`) | `Chromium Embedded Framework.framework`; `gpu-metal` (ANGLE Metal), `cpu-swiftshader` |
 
 - `scripts/download-cef.sh` auto-detects Linux x86_64, Linux ARM64, and macOS arm64, downloads the pinned Spotify CEF build, and flattens `Release/` + `Resources/` into the target directory. On Windows, `scripts/download-cef.ps1` downloads the pinned `windows64` build, flattens it into `cef-runtime/` (or `-TargetDir`), and prints the exact `CEF_PATH` / `PATH` setup.
-- Run `scripts/download-cef.ps1` from PowerShell, then set `$env:CEF_PATH = "<path>\cef-runtime"`, prepend it to `$env:Path`, and run `cargo build --release -p cef-rs-worker`. The Windows release zip contains `cef-rs-renderer.exe`, `cef-rs-worker.exe`, `js-bridge/`, `scripts/download-cef.ps1`, `assets/icon.svg`, `README.md`, and `LICENSE`.
+- The Windows release zip contains `cef-rs-renderer.exe`, `cef-rs-worker.exe`, `js-bridge/`, `scripts/download-cef.ps1`, `assets/icon.svg`, `README.md`, and `LICENSE`.
 - Platform wiring: Linux keeps `memfd_create` + `--shm-fd` and `PR_SET_CHILD_SUBREAPER` / `PR_SET_PDEATHSIG=SIGKILL`; macOS uses POSIX `shm_open` + `--shm-name`, process groups, and clean IPC-EOF worker exit; Windows uses Win32 file mappings (`Local\cefrs_<pid>_<id>` + `--shm-name`), loopback TCP worker IPC with a per-worker hex handshake token (`--ipc-addr` + `--ipc-token`), and Win32 Job Objects with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` to tear down the worker and Chromium child tree.
 - Worker resolution uses `std::env::consts::EXE_SUFFIX` (`cef-rs-worker.exe` on Windows, `cef-rs-worker` on Unix). Hardware H.264 probes remain 256x256 active encodes: `h264_nvenc`/`h264_vaapi`/`h264_qsv` on Linux, `h264_amf`/`h264_nvenc`/`h264_qsv` on Windows, and `h264_videotoolbox` on macOS.
 - Android/Termux is intentionally out of scope for `cef-rs`; `rustren` handles Android/Termux natively.
