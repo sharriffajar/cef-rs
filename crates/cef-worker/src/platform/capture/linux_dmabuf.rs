@@ -1122,7 +1122,9 @@ mod tests {
         let file = std::fs::File::open("/dev/null").unwrap();
         use std::os::fd::AsRawFd;
         let base_fd = file.as_raw_fd();
-        let before = fd_count();
+        // The libtest harness may transiently open/close fds on other test threads; settle on a
+        // stable baseline before measuring our own 200 dup/close cycles.
+        let before = stable_fd_count();
         for i in 0..200 {
             // Success handoff: emulate Vulkan closing the dup after ownership transfer.
             let owned = import_fd_with_cleanup(base_fd, |_| true).unwrap();
@@ -1131,8 +1133,26 @@ mod tests {
             let err = import_fd_with_cleanup(base_fd, |_| false).unwrap_err();
             assert!(err.message.contains("VkAllocateMemory failed"), "cycle {i}");
         }
-        let after = fd_count();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut after = fd_count();
+        while after != before && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+            after = fd_count();
+        }
         assert_eq!(before, after, "dup ownership cleanup leaked fds");
+    }
+
+    fn stable_fd_count() -> usize {
+        let mut previous = fd_count();
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(2));
+            let current = fd_count();
+            if current == previous {
+                return current;
+            }
+            previous = current;
+        }
+        previous
     }
 
     #[test]
