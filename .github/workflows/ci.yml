@@ -35,13 +35,43 @@ jobs:
       - name: Check licenses, advisories, bans, and sources
         run: cargo deny check
 
-  test-and-smoke:
-    runs-on: ubuntu-24.04
+  test-cross-platform:
+    name: Test ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            platform: linux64
+            cef_dir: .cef/linux64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            platform: linuxarm64
+            cef_dir: .cef/linuxarm64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows64
+            cef_dir: .cef/windows64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform: macosarm64
+            cef_dir: .cef/macosarm64
+    runs-on: ${{ matrix.os }}
+    env:
+      CEF_PATH: ${{ github.workspace }}/${{ matrix.cef_dir }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install system dependencies & FFmpeg
+      - name: Install Rust stable toolchain with target & clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy
+
+      - name: Install Linux system dependencies & FFmpeg
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -50,46 +80,49 @@ jobs:
             libxcb1 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
             libpango-1.0-0 libcairo2 fontconfig fonts-liberation ffmpeg
 
-      - name: Install Rust stable toolchain with clippy
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+      - name: Install macOS FFmpeg
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
 
-      - name: Cache Cargo registry & target
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run pure-Rust workspace tests
-        run: cargo test --locked
-
-      - name: Cache CEF Linux x86_64 binaries
+      - name: Cache CEF binaries
         id: cache-cef
         uses: actions/cache@v4
         with:
-          path: .cef/linux64
-          key: cef-linux64-158.1.1-stripped
+          path: ${{ matrix.cef_dir }}
+          key: cef-${{ matrix.platform }}-158.1.1-stripped-v2
 
-      - name: Download CEF binaries
-        if: steps.cache-cef.outputs.cache-hit != 'true'
+      - name: Download CEF binaries (Unix)
+        if: steps.cache-cef.outputs.cache-hit != 'true' && runner.os != 'Windows'
         run: |
           chmod +x scripts/download-cef.sh
-          ./scripts/download-cef.sh .cef/linux64
+          CEF_PLATFORM="${{ matrix.platform }}" ./scripts/download-cef.sh "${{ matrix.cef_dir }}"
 
-      - name: Build & test cef-rs-worker
-        env:
-          CEF_PATH: ${{ github.workspace }}/.cef/linux64
+      - name: Download CEF binaries (Windows)
+        if: steps.cache-cef.outputs.cache-hit != 'true' && runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/download-cef.ps1 -TargetDir "${{ matrix.cef_dir }}" -Platform windows64
+
+      - name: Add CEF runtime to PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          cargo build --locked
-          cargo build --locked -p cef-rs-worker
-          cargo test --locked -p cef-rs-worker
+          "${{ github.workspace }}\${{ matrix.cef_dir }}".Replace('/', '\') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Clippy cef-rs-worker
-        env:
-          CEF_PATH: ${{ github.workspace }}/.cef/linux64
+      - name: Run pure-Rust workspace tests
+        run: cargo test --locked --workspace --exclude cef-rs-worker
+
+      - name: Build cef-rs-worker
+        run: cargo build --locked -p cef-rs-worker
+
+      - name: Test cef-rs-worker
+        run: cargo test --locked -p cef-rs-worker
+
+      - name: Clippy cef-rs-worker (Linux x86_64)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: cargo clippy -p cef-rs-worker --all-targets --locked -- -D warnings
 
-      - name: End-to-end smoke test (doctor + deterministic preview + MP4 assertions)
-        env:
-          CEF_PATH: ${{ github.workspace }}/.cef/linux64
+      - name: End-to-end smoke test (Linux x86_64)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
           ./target/debug/cef-rs-renderer doctor --cef-dir "$CEF_PATH" --json
           ./scripts/ci-smoke.sh ./target/debug/cef-rs-renderer "$CEF_PATH" "$PWD/js-bridge"

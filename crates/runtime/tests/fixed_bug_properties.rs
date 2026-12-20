@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 //! Property tests for fixed bugs F-01..F-13 (see `docs/audit-fixed-bugs-invariants.md`).
 //!
 //! Coverage owned by this crate:
@@ -510,6 +511,7 @@ proptest! {
             )],
             enable_cmd_pipe: false,
             shm_fd: None,
+            shm_name: None,
             slot_count: None,
         };
         let mut proc = spawn_worker(&spec).unwrap();
@@ -594,6 +596,7 @@ proptest! {
             )],
             enable_cmd_pipe: false,
             shm_fd: None,
+            shm_name: None,
             slot_count: None,
         };
         let mut proc = spawn_worker(&spec).unwrap();
@@ -641,6 +644,7 @@ proptest! {
             )],
             enable_cmd_pipe: true,
             shm_fd: None,
+            shm_name: None,
             slot_count: None,
         };
         let mut proc = spawn_worker(&spec).unwrap();
@@ -710,6 +714,7 @@ fn known_gap_f03_invalid_utf8_line_reports_line_number_and_preview() {
         )],
         enable_cmd_pipe: false,
         shm_fd: None,
+        shm_name: None,
         slot_count: None,
     };
     let mut proc = spawn_worker(&spec).unwrap();

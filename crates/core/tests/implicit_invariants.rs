@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 //! Implicit invariant tests for `cef-rs-core` (audit I-01, I-02, I-08, I-17..I-22, I-41, I-42).
 //!
 //! All property tests use `proptest` with a fixed seed and disabled failure persistence.

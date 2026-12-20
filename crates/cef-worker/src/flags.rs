@@ -62,6 +62,12 @@ pub struct WorkerArgs {
     #[arg(long)]
     pub shm_fd: Option<i32>,
     #[arg(long)]
+    pub shm_name: Option<String>,
+    #[arg(long)]
+    pub ipc_addr: Option<String>,
+    #[arg(long)]
+    pub ipc_token: Option<String>,
+    #[arg(long)]
     pub slot_count: Option<usize>,
 }
 

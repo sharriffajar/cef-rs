@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 //! Property tests for fixed bugs F-01..F-13 (see `docs/audit-fixed-bugs-invariants.md`).
 //!
 //! Coverage owned by this crate:

@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 //! Implicit invariant tests for `cef-rs-mcp` (audit I-38..I-40).
 //!
 //! Passing tests cover capacity acquisition/release, terminal job retention bound, cancel

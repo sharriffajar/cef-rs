@@ -1,8 +1,9 @@
-//! Pure-Rust environment diagnostics, worker process supervision, memfd ShmPool, and multi-tab orchestration.
+//! Pure-Rust environment diagnostics, worker process supervision, cross-platform ShmPool, and multi-tab orchestration.
 //! This crate has ZERO `libcef` linkage.
 
 pub mod doctor;
 pub mod orchestrator;
+pub mod platform;
 pub mod shm_pool;
 pub mod worker_ipc;
 

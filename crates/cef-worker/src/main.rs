@@ -1,6 +1,7 @@
 mod app;
 mod client;
 mod flags;
+mod platform;
 mod shm;
 mod stepper;
 
@@ -20,9 +21,7 @@ use client::{dispatch_action, ShutdownCoordinator, WorkerClient};
 use flags::{WorkerArgs, WorkerMode};
 use shm::WorkerShm;
 use std::collections::{HashMap, VecDeque};
-use std::fs::File;
-use std::io::{BufRead, BufReader};
-use std::os::fd::FromRawFd;
+use std::io::BufRead;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use stepper::{BackgroundEncoder, FrameStepper, ProgressWriter, PumpSignal};
@@ -57,27 +56,16 @@ fn require_arg<T>(
     })
 }
 
-fn set_cloexec(fd: Option<i32>) {
-    if let Some(raw) = fd {
-        if raw >= 0 {
-            unsafe {
-                libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC);
-            }
-        }
-    }
-}
-
 /// Spawns a dedicated reader thread on `--cmd-fd` that ONLY parses `WorkerCommand` NDJSON lines,
 /// pushes them into `cmd_queue`, and wakes `TID_UI` via `pump_signal.schedule_work(0)`.
 /// CEF APIs are NEVER invoked from this thread.
 fn spawn_cmd_reader(
-    cmd_fd: i32,
+    mut reader: Box<dyn BufRead + Send>,
     cmd_queue: Arc<Mutex<VecDeque<WorkerCommand>>>,
     pump_signal: Arc<PumpSignal>,
     progress: Arc<Mutex<ProgressWriter>>,
 ) {
     std::thread::spawn(move || {
-        let mut reader = BufReader::new(unsafe { File::from_raw_fd(cmd_fd) });
         let mut line = String::new();
         loop {
             line.clear();
@@ -158,13 +146,32 @@ fn main() {
         std::process::exit(0);
     }
 
-    // Guardrail #3: Set FD_CLOEXEC on progress_fd, cmd_fd, and shm_fd BEFORE cef::initialize()
+    // Guardrail #3: Set FD_CLOEXEC on inherited Unix descriptors BEFORE cef::initialize()
     // so Chromium renderer/GPU subprocesses never inherit parent IPC or memfd descriptors.
-    set_cloexec(args.progress_fd);
-    set_cloexec(args.cmd_fd);
-    set_cloexec(args.shm_fd);
+    platform::ipc::set_cloexec_fd(args.progress_fd);
+    platform::ipc::set_cloexec_fd(args.cmd_fd);
+    platform::ipc::set_cloexec_fd(args.shm_fd);
 
-    let progress = Arc::new(Mutex::new(ProgressWriter::from_raw_fd(args.progress_fd)));
+    let channels = match platform::ipc::open_worker_channels(
+        args.progress_fd,
+        args.cmd_fd,
+        args.ipc_addr.as_deref(),
+        args.ipc_token.as_deref(),
+        args.mode == WorkerMode::Render,
+    ) {
+        Ok(channels) => channels,
+        Err(err) => {
+            eprintln!("{}", err.message);
+            std::process::exit(err.exit_code as i32);
+        }
+    };
+    let platform::ipc::WorkerChannels {
+        progress_writer,
+        cmd_reader,
+    } = channels;
+    let progress = Arc::new(Mutex::new(ProgressWriter::from_writer(Some(
+        progress_writer,
+    ))));
     let url = require_arg(
         args.url.clone(),
         "--url",
@@ -187,21 +194,21 @@ fn main() {
     let coordinator = ShutdownCoordinator::new(Arc::clone(&pump_signal));
     let tab_count = args.effective_tabs();
 
-    // Map parent-owned memfd in multi-tab Render mode (fstat validated before mmap).
+    // Map parent-owned shared memory in multi-tab Render mode.
     let shm: Option<Arc<WorkerShm>> = if args.mode == WorkerMode::Render {
-        let shm_fd = require_arg(
-            args.shm_fd,
-            "--shm-fd",
-            "Launch via cef-rs-renderer.",
-            &progress,
-        );
         let slot_count = require_arg(
             args.slot_count,
             "--slot-count",
             "Launch via cef-rs-renderer.",
             &progress,
         );
-        match WorkerShm::from_raw_fd(shm_fd, slot_count, args.width, args.height) {
+        match platform::shm::open_for_worker(
+            args.shm_fd,
+            args.shm_name.as_deref(),
+            slot_count,
+            args.width,
+            args.height,
+        ) {
             Ok(mapped) => Some(Arc::new(mapped)),
             Err(err) => fail_and_exit(&progress, err),
         }
@@ -209,17 +216,22 @@ fn main() {
         None
     };
 
-    // Spawn non-CEF cmd-fd reader thread in Render mode (commands dispatched strictly on TID_UI).
+    // Spawn non-CEF command reader thread in Render mode (commands dispatched strictly on TID_UI).
     let cmd_queue: Arc<Mutex<VecDeque<WorkerCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
     if args.mode == WorkerMode::Render {
-        let cmd_fd = require_arg(
-            args.cmd_fd,
-            "--cmd-fd",
-            "Launch via cef-rs-renderer.",
-            &progress,
-        );
+        let reader = cmd_reader.unwrap_or_else(|| {
+            fail_and_exit(
+                &progress,
+                StructuredError::new(
+                    ErrorCode::InvalidArguments,
+                    "Missing worker command channel for render mode.",
+                    "Launch via cef-rs-renderer.",
+                    false,
+                ),
+            )
+        });
         spawn_cmd_reader(
-            cmd_fd,
+            reader,
             Arc::clone(&cmd_queue),
             Arc::clone(&pump_signal),
             Arc::clone(&progress),

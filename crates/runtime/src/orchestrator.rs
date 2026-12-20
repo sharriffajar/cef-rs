@@ -1,8 +1,8 @@
 use crate::doctor::{locate_worker_binary, resolve_cef_dir};
+use crate::platform;
+use crate::platform::shm::ShmAttachment;
 use crate::shm_pool::{ShmPool, ShmRegion};
-use crate::worker_ipc::{
-    parse_worker_message_line, signal_process_group, spawn_worker, WorkerProcess, WorkerSpawnSpec,
-};
+use crate::worker_ipc::{parse_worker_message_line, spawn_worker, WorkerProcess, WorkerSpawnSpec};
 use cef_rs_core::{
     ErrorCode, FrameDispatcher, PreviewJob, ProgressEvent, ProgressEventKind, RenderJob,
     RenderResult, SecurityPolicy, StructuredError, WorkerCommand, WorkerMessage,
@@ -14,31 +14,17 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, Once};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub type ProgressCallback = Arc<dyn Fn(ProgressEvent) + Send + Sync>;
 
-static SUBREAPER_ONCE: Once = Once::new();
-
-/// Installs `PR_SET_CHILD_SUBREAPER` once so orphaned Chromium/GPU grandchildren are reparented
-/// to `cef-rs-renderer` and reaped cleanly even inside containers without `--init`.
 fn ensure_child_subreaper() {
-    SUBREAPER_ONCE.call_once(|| {
-        #[cfg(target_os = "linux")]
-        unsafe {
-            libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
-        }
-    });
+    platform::process::ensure_child_subreaper();
 }
 
-/// Drains any exited grandchildren without blocking so zero `<defunct>` processes linger.
 fn reap_zombies_nonblocking() {
-    #[cfg(unix)]
-    unsafe {
-        let mut status: libc::c_int = 0;
-        while libc::waitpid(-1, &mut status, libc::WNOHANG) > 0 {}
-    }
+    platform::process::reap_zombies_nonblocking();
 }
 
 #[derive(Debug, Clone)]
@@ -90,24 +76,22 @@ impl CancellationHandle {
         *self.active_ffmpeg_pid.lock().unwrap() = pid;
     }
 
-    fn signal_all(&self, sig: i32) {
+    fn signal_all(&self, force: bool) {
         for pgid in self.active_pgids.lock().unwrap().clone() {
-            signal_process_group(pgid, sig);
+            platform::process::signal_process_group(pgid, force);
         }
         if let Some(pid) = *self.active_ffmpeg_pid.lock().unwrap() {
-            unsafe {
-                libc::kill(pid as i32, sig);
-            }
+            platform::process::signal_pid(pid, force);
         }
     }
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
-        self.signal_all(libc::SIGTERM);
+        self.signal_all(false);
     }
 
     pub fn escalate_sigkill(&self) {
-        self.signal_all(libc::SIGKILL);
+        self.signal_all(true);
     }
 }
 
@@ -128,11 +112,14 @@ fn resolve_worker_and_cef(ctx: &RuntimeContext) -> RenderResult<(PathBuf, PathBu
             false,
         )
     })?;
-    if !cef_dir.join("libcef.so").is_file() {
+    if !platform::cef_env::cef_library_present(&cef_dir) {
         return Err(StructuredError::new(
             ErrorCode::CefNotFound,
-            format!("libcef.so was not found inside '{}'.", cef_dir.display()),
-            "Run `./scripts/download-cef.sh .cef/linux64` and pass `--cef-dir .cef/linux64`.",
+            format!(
+                "CEF runtime library was not found inside '{}'.",
+                cef_dir.display()
+            ),
+            "Run the platform CEF download script and pass `--cef-dir` pointing at its output.",
             false,
         ));
     }
@@ -197,6 +184,7 @@ pub fn run_preview_job(
         extra_env: Vec::new(),
         enable_cmd_pipe: false,
         shm_fd: None,
+        shm_name: None,
         slot_count: None,
     })?;
     let pgid = worker.pgid();
@@ -368,7 +356,7 @@ fn spawn_ffmpeg_writer_thread(
 }
 
 fn spawn_progress_reader_thread(
-    mut reader: std::io::BufReader<std::fs::File>,
+    mut reader: std::io::BufReader<platform::ipc::IpcReader>,
     event_tx: mpsc::Sender<OrchEvent>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
@@ -488,6 +476,10 @@ pub fn run_render_job(
     push_opt(&mut args, "--frame-timeout-ms", job.frame_timeout_ms);
     append_security_flags(&mut args, &ctx.policy);
 
+    let (shm_fd, shm_name) = match shm_pool.worker_attachment() {
+        ShmAttachment::Fd(fd) => (Some(fd), None),
+        ShmAttachment::Name(name) => (None, Some(name)),
+    };
     let started = Instant::now();
     let mut worker = match spawn_worker(&WorkerSpawnSpec {
         worker_binary,
@@ -495,7 +487,8 @@ pub fn run_render_job(
         args,
         extra_env: Vec::new(),
         enable_cmd_pipe: true,
-        shm_fd: Some(shm_pool.raw_fd()),
+        shm_fd,
+        shm_name,
         slot_count: Some(slot_count),
     }) {
         Ok(w) => w,

@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 //! Implicit invariant tests for `cef-rs-cli` (audit I-41, I-43).
 //!
 //! Verifies the CLI JSON error/success contracts, documented exit-code mapping, and doctor

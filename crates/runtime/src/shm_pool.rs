@@ -1,9 +1,9 @@
+use crate::platform::shm::{Mapping, ShmAttachment};
 use cef_rs_core::{ErrorCode, RenderResult, StructuredError};
 use std::collections::VecDeque;
-use std::ffi::CString;
 use std::sync::Arc;
 
-/// Computes `(slot_bytes, total_bytes)` with overflow checks and `off_t` bounds validation.
+/// Computes `(slot_bytes, total_bytes)` with overflow checks and OS mapping-size bounds validation.
 pub fn checked_pool_layout(
     slot_count: usize,
     width: u32,
@@ -41,7 +41,7 @@ pub fn checked_pool_layout(
     if total_bytes > i64::MAX as usize {
         return Err(StructuredError::new(
             ErrorCode::InvalidArguments,
-            format!("Shared memory pool size {total_bytes} exceeds OS off_t limit."),
+            format!("Shared memory pool size {total_bytes} exceeds OS mapping-size limit."),
             "Reduce --workers or output resolution.",
             false,
         ));
@@ -49,15 +49,15 @@ pub fn checked_pool_layout(
     Ok((slot_bytes, total_bytes))
 }
 
-/// Owns the underlying Linux `memfd_create` descriptor and `MAP_SHARED` mapping.
+/// Owns the underlying platform shared-memory mapping (`memfd` on Linux, POSIX `shm_open`
+/// on macOS, Win32 file mapping on Windows).
 ///
 /// Safety invariant for `Send + Sync`: slot ownership is strictly exclusive by protocol
 /// (worker writes a slot only between `AssignFrame` and `FrameReady`; FFmpeg writer thread
 /// reads a slot only between `WriteSlot` and `EncodeWritten`), so no two threads/processes
 /// access the same slot concurrently.
 pub struct ShmRegion {
-    fd: i32,
-    ptr: *mut u8,
+    mapping: Mapping,
     slot_count: usize,
     slot_bytes: usize,
     total_bytes: usize,
@@ -68,7 +68,11 @@ unsafe impl Sync for ShmRegion {}
 
 impl ShmRegion {
     pub fn raw_fd(&self) -> i32 {
-        self.fd
+        self.mapping.raw_fd()
+    }
+
+    pub fn worker_attachment(&self) -> ShmAttachment {
+        self.mapping.attachment()
     }
 
     pub fn slot_count(&self) -> usize {
@@ -92,7 +96,7 @@ impl ShmRegion {
             self.slot_count
         );
         let offset = slot_id * self.slot_bytes;
-        unsafe { std::slice::from_raw_parts(self.ptr.add(offset), self.slot_bytes) }
+        unsafe { std::slice::from_raw_parts(self.mapping.as_ptr().add(offset), self.slot_bytes) }
     }
 
     /// Writes `data` into `slot_id` (used in tests and single-owner helpers).
@@ -109,25 +113,16 @@ impl ShmRegion {
         );
         let offset = slot_id * self.slot_bytes;
         unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(offset), self.slot_bytes);
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                self.mapping.as_ptr().add(offset),
+                self.slot_bytes,
+            );
         }
     }
 }
 
-impl Drop for ShmRegion {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.ptr.is_null() {
-                libc::munmap(self.ptr.cast::<libc::c_void>(), self.total_bytes);
-            }
-            if self.fd >= 0 {
-                libc::close(self.fd);
-            }
-        }
-    }
-}
-
-/// Parent-owned shared-memory BGRA frame ring buffer backed by Linux `memfd_create`.
+/// Parent-owned shared-memory BGRA frame ring buffer backed by the platform shared-memory layer.
 pub struct ShmPool {
     region: Arc<ShmRegion>,
     free_slots: VecDeque<usize>,
@@ -137,80 +132,13 @@ pub struct ShmPool {
 impl ShmPool {
     pub fn new(slot_count: usize, width: u32, height: u32) -> RenderResult<Self> {
         let (slot_bytes, total_bytes) = checked_pool_layout(slot_count, width, height)?;
-
-        let name = CString::new("cef-rs-frames").expect("static memfd name has no NUL");
-        #[cfg(target_os = "linux")]
-        let fd = unsafe {
-            libc::syscall(
-                libc::SYS_memfd_create,
-                name.as_ptr(),
-                libc::MFD_CLOEXEC as libc::c_uint,
-            ) as i32
-        };
-        #[cfg(not(target_os = "linux"))]
-        let fd: i32 = {
-            let _ = name;
-            return Err(StructuredError::new(
-                ErrorCode::InternalError,
-                "memfd_create shared memory pool is only supported on Linux.",
-                "Run cef-rs-renderer on Linux.",
-                false,
-            ));
-        };
-
-        if fd < 0 {
-            return Err(StructuredError::new(
-                ErrorCode::InternalError,
-                format!("memfd_create failed: {}", std::io::Error::last_os_error()),
-                "Verify kernel supports memfd_create (Linux >= 3.17).",
-                true,
-            ));
-        }
-
-        if unsafe { libc::ftruncate(fd, total_bytes as libc::off_t) } != 0 {
-            let err = std::io::Error::last_os_error();
-            unsafe {
-                libc::close(fd);
-            }
-            return Err(StructuredError::new(
-                ErrorCode::InternalError,
-                format!("ftruncate({total_bytes}) on memfd failed: {err}"),
-                "Verify sufficient system RAM / /dev/shm headroom for the configured resolution and --workers.",
-                true,
-            ));
-        }
-
-        let mapped = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                total_bytes,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd,
-                0,
-            )
-        };
-        if mapped == libc::MAP_FAILED {
-            let err = std::io::Error::last_os_error();
-            unsafe {
-                libc::close(fd);
-            }
-            return Err(StructuredError::new(
-                ErrorCode::InternalError,
-                format!("mmap({total_bytes}) on memfd failed: {err}"),
-                "Verify virtual address space and memory limits.",
-                true,
-            ));
-        }
-
+        let mapping = Mapping::create(total_bytes)?;
         let region = Arc::new(ShmRegion {
-            fd,
-            ptr: mapped.cast::<u8>(),
+            mapping,
             slot_count,
             slot_bytes,
             total_bytes,
         });
-
         Ok(Self {
             region,
             free_slots: (0..slot_count).collect(),
@@ -220,6 +148,10 @@ impl ShmPool {
 
     pub fn raw_fd(&self) -> i32 {
         self.region.raw_fd()
+    }
+
+    pub fn worker_attachment(&self) -> ShmAttachment {
+        self.region.worker_attachment()
     }
 
     pub fn region(&self) -> Arc<ShmRegion> {
