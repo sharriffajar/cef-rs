@@ -270,7 +270,7 @@ impl CaptureConfig {
     pub fn fallback_reason(&self) -> Option<String> {
         match self.capture_mode {
             CaptureMode::Auto => Some(
-                "GPU capture backends are not available in this release; Auto resolved to CpuOnPaint."
+                "Auto resolved to CpuOnPaint (no active OS GPU capture backend for this configuration)."
                     .to_string(),
             ),
             CaptureMode::Cpu => None,
@@ -289,6 +289,14 @@ impl CaptureConfig {
 pub fn planned_pixel_format(capture: &CaptureConfig, backend_is_gpu: bool) -> PixelFormat {
     #[cfg(target_os = "windows")]
     if backend_is_gpu && capture.capture_mode != CaptureMode::Cpu && !capture.transparent {
+        return PixelFormat::Nv12;
+    }
+    #[cfg(target_os = "linux")]
+    if backend_is_gpu
+        && capture.capture_mode != CaptureMode::Cpu
+        && !capture.transparent
+        && std::path::Path::new("/dev/dri").is_dir()
+    {
         return PixelFormat::Nv12;
     }
     let _ = backend_is_gpu;

@@ -1,0 +1,51 @@
+#version 450
+// BGRA/RGBA -> NV12 (BT.709) compute shader. Each invocation converts a 4x2 texel tile:
+//   Y plane: 2 uint32 words (4 bytes per row)
+//   UV plane: 1 uint32 word (2 chroma pairs = 4 bytes)
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D uSrc;
+layout(std430, set = 0, binding = 1) buffer OutNv12 { uint words[]; };
+layout(push_constant) uniform PC { uint width; uint height; } pc;
+
+vec3 sampleRGB(ivec2 p) {
+  return texelFetch(uSrc, p, 0).rgb;
+}
+float luma(vec3 c) {
+  return clamp(16.0 + (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) * 219.0, 0.0, 255.0);
+}
+vec2 chroma(vec3 c) {
+  float u = 128.0 + (-0.114572 * c.r - 0.385428 * c.g + 0.5 * c.b) * 224.0;
+  float v = 128.0 + (0.5 * c.r - 0.454153 * c.g - 0.045847 * c.b) * 224.0;
+  return vec2(clamp(u, 0.0, 255.0), clamp(v, 0.0, 255.0));
+}
+uint pack4(float a, float b, float c, float d) {
+  uint ua = uint(a + 0.5) & 0xFFu;
+  uint ub = uint(b + 0.5) & 0xFFu;
+  uint uc = uint(c + 0.5) & 0xFFu;
+  uint ud = uint(d + 0.5) & 0xFFu;
+  return ua | (ub << 8) | (uc << 16) | (ud << 24);
+}
+void main() {
+  ivec2 tile = ivec2(gl_GlobalInvocationID.xy) * ivec2(4, 2);
+  int w = int(pc.width);
+  int h = int(pc.height);
+  if (tile.x + 4 > w || tile.y + 2 > h) return;
+  vec3 r0c0 = sampleRGB(tile + ivec2(0, 0));
+  vec3 r0c1 = sampleRGB(tile + ivec2(1, 0));
+  vec3 r0c2 = sampleRGB(tile + ivec2(2, 0));
+  vec3 r0c3 = sampleRGB(tile + ivec2(3, 0));
+  vec3 r1c0 = sampleRGB(tile + ivec2(0, 1));
+  vec3 r1c1 = sampleRGB(tile + ivec2(1, 1));
+  vec3 r1c2 = sampleRGB(tile + ivec2(2, 1));
+  vec3 r1c3 = sampleRGB(tile + ivec2(3, 1));
+  uint y0 = pack4(luma(r0c0), luma(r0c1), luma(r0c2), luma(r0c3));
+  uint y1 = pack4(luma(r1c0), luma(r1c1), luma(r1c2), luma(r1c3));
+  int y_word0 = (tile.y * w + tile.x) / 4;
+  int y_word1 = ((tile.y + 1) * w + tile.x) / 4;
+  words[y_word0] = y0;
+  words[y_word1] = y1;
+  vec2 uv0 = chroma((r0c0 + r0c1 + r1c0 + r1c1) * 0.25);
+  vec2 uv1 = chroma((r0c2 + r0c3 + r1c2 + r1c3) * 0.25);
+  int uv_word = (w * h + (tile.y / 2) * w + tile.x) / 4;
+  words[uv_word] = pack4(uv0.x, uv0.y, uv1.x, uv1.y);
+}

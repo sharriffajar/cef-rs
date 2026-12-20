@@ -5,9 +5,11 @@
 
 use crate::shm::WorkerShm;
 pub use cef_rs_core::CaptureConfig;
-use cef_rs_core::RenderResult;
+use cef_rs_core::{PixelFormat, RenderResult};
 
 pub mod cpu_fallback;
+#[cfg(target_os = "linux")]
+pub mod linux_dmabuf;
 #[cfg(target_os = "windows")]
 pub mod win_d3d11;
 
@@ -341,6 +343,75 @@ pub fn pack_nv12_to_shm(
     Ok(())
 }
 
+/// Decodes a 4-byte sentinel in BGRA_8888 or RGBA_8888 byte order, requiring alpha == 255.
+pub fn decode_sentinel_pixel(pixel: [u8; 4], pix_fmt: PixelFormat) -> Option<u32> {
+    if pixel[3] != 255 {
+        return None;
+    }
+    match pix_fmt {
+        PixelFormat::Rgba8 => {
+            Some(((pixel[2] as u32) << 16) | ((pixel[1] as u32) << 8) | pixel[0] as u32)
+        }
+        _ => Some(((pixel[0] as u32) << 16) | ((pixel[1] as u32) << 8) | pixel[2] as u32),
+    }
+}
+
+/// Packs pitched RGBA staging rows into tightly packed BGRA for SHM/FFmpeg.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn pack_rgba_to_shm(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    row_pitch: usize,
+    dst: &mut [u8],
+    unpremultiply: bool,
+) -> RenderResult<()> {
+    let row_bytes = width as usize * 4;
+    let required = row_bytes * height as usize;
+    if row_pitch < row_bytes
+        || src.len() < row_pitch.saturating_mul(height as usize)
+        || dst.len() != required
+    {
+        return Err(cef_rs_core::StructuredError::new(
+            cef_rs_core::ErrorCode::InternalError,
+            "Invalid pitched RGBA staging layout.",
+            "Verify mapped RowPitch and dimensions.",
+            false,
+        ));
+    }
+    for y in 0..height as usize {
+        let src_row = &src[y * row_pitch..y * row_pitch + row_bytes];
+        let dst_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
+        let mut straight = vec![0u8; row_bytes];
+        if unpremultiply {
+            unpremultiply_bgra_to_rgba(src_row, &mut straight);
+            for (s, d) in straight
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = s[3];
+            }
+        } else {
+            for (s, d) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = s[3];
+            }
+        }
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,5 +548,24 @@ mod tests {
         assert!(!ring.is_busy(2));
         // Wrap back around to slot 0 after release.
         assert_eq!(ring.acquire(), Some(2));
+    }
+    #[test]
+    fn bgra_and_rgba_sentinel_decoding_validates_alpha() {
+        let token = 0x123456u32;
+        let rgba = [
+            (token & 0xFF) as u8,
+            ((token >> 8) & 0xFF) as u8,
+            ((token >> 16) & 0xFF) as u8,
+            255,
+        ];
+        assert_eq!(decode_sentinel_pixel(rgba, PixelFormat::Rgba8), Some(token));
+        assert_eq!(decode_dxgi_sentinel_bgra(rgba), Some(0x563412));
+        let bgra = [
+            ((token >> 16) & 0xFF) as u8,
+            ((token >> 8) & 0xFF) as u8,
+            (token & 0xFF) as u8,
+            255,
+        ];
+        assert_eq!(decode_sentinel_pixel(bgra, PixelFormat::Bgra8), Some(token));
     }
 }

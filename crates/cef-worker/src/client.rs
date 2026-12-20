@@ -41,6 +41,34 @@ fn win_capture_context() -> Option<&'static Arc<WinCaptureContext>> {
     WIN_CAPTURE_CONTEXT.get()
 }
 
+#[cfg(target_os = "linux")]
+use crate::platform::capture::linux_dmabuf::LinuxDmaBufCaptureBackend;
+#[cfg(target_os = "linux")]
+use crate::platform::capture::CaptureConfig as LinuxCaptureConfig;
+#[cfg(target_os = "linux")]
+use crate::shm::WorkerShm as LinuxWorkerShm;
+
+#[cfg(target_os = "linux")]
+pub struct LinuxCaptureContext {
+    pub backend: Arc<Mutex<LinuxDmaBufCaptureBackend>>,
+    pub shm: Option<Arc<LinuxWorkerShm>>,
+    pub config: LinuxCaptureConfig,
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_CAPTURE_CONTEXT: std::sync::OnceLock<Arc<LinuxCaptureContext>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub fn install_linux_capture_context(ctx: Arc<LinuxCaptureContext>) {
+    let _ = LINUX_CAPTURE_CONTEXT.set(ctx);
+}
+
+#[cfg(target_os = "linux")]
+fn linux_capture_context() -> Option<&'static Arc<LinuxCaptureContext>> {
+    LINUX_CAPTURE_CONTEXT.get()
+}
+
 pub struct ShutdownCoordinator {
     pub shutdown_requested: AtomicBool,
     pub closed_tabs: AtomicUsize,
@@ -202,7 +230,7 @@ wrap_render_handler! {
             dispatch_action(browser, action, &self.coordinator);
         }
 
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         fn on_accelerated_paint(
             &self,
             _browser: Option<&mut Browser>,
@@ -213,9 +241,7 @@ wrap_render_handler! {
             if type_ != PaintElementType::VIEW {
                 return;
             }
-            let (Some(info), Some(ctx)) = (info, win_capture_context()) else {
-                return;
-            };
+            let Some(info) = info else { return; };
             let pending = self.stepper.lock().unwrap().pending_accelerated_paint();
             let Some((frame, shm_slot)) = pending else {
                 return;
@@ -232,23 +258,42 @@ wrap_render_handler! {
             let on_stale = Arc::new(move |p: crate::platform::capture::PendingGpuFrame| {
                 stepper.lock().unwrap().on_accelerated_stale(p.frame);
             });
-            let _ = self
-                .stepper
+            self.stepper
                 .lock()
                 .unwrap()
                 .notify_accelerated_sentinel_verified();
-            let mut backend = ctx.backend.lock().unwrap();
-            backend.begin_accelerated_frame(
-                0,
-                frame,
-                shm_slot,
-                token,
-                ctx.shm.clone(),
-                ctx.config.clone(),
-                Some(on_ready),
-                Some(on_stale),
-            );
-            let _ = backend.submit_accelerated_paint(info);
+            #[cfg(target_os = "windows")]
+            if let Some(ctx) = win_capture_context() {
+                let mut backend = ctx.backend.lock().unwrap();
+                backend.begin_accelerated_frame(
+                    0,
+                    frame,
+                    shm_slot,
+                    token,
+                    ctx.shm.clone(),
+                    ctx.config.clone(),
+                    Some(on_ready),
+                    Some(on_stale),
+                );
+                let _ = backend.submit_accelerated_paint(info);
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(ctx) = linux_capture_context() {
+                let mut backend = ctx.backend.lock().unwrap();
+                backend.begin_accelerated_frame(
+                    0,
+                    frame,
+                    shm_slot,
+                    token,
+                    ctx.shm.clone(),
+                    ctx.config.clone(),
+                    Some(on_ready),
+                    Some(on_stale),
+                );
+                let _ = backend.submit_accelerated_paint(info);
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+            let _ = (token, on_ready, on_stale);
         }
     }
 }

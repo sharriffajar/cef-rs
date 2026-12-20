@@ -5,6 +5,8 @@ mod platform;
 mod shm;
 mod stepper;
 
+#[cfg(target_os = "linux")]
+use crate::platform::capture::linux_dmabuf::LinuxDmaBufCaptureBackend;
 #[cfg(target_os = "windows")]
 use crate::platform::capture::win_d3d11::WinD3D11CaptureBackend;
 use app::WorkerApp;
@@ -17,11 +19,13 @@ use cef_rs_core::{
     expand_preview_paths, planned_pixel_format, ActiveCaptureCaps, ErrorCode, FrameSink,
     StructuredError, WorkerCommand, WorkerMessage, WORKER_PROTOCOL_VERSION,
 };
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 use cef_rs_core::{CaptureMode, PixelFormat};
 use cef_rs_encoder::PngSink;
 use clap::Parser;
 use client::{dispatch_action, ShutdownCoordinator, WorkerClient};
+#[cfg(target_os = "linux")]
+use client::{install_linux_capture_context, LinuxCaptureContext};
 #[cfg(target_os = "windows")]
 use client::{install_win_capture_context, WinCaptureContext};
 use flags::{WorkerArgs, WorkerMode};
@@ -313,10 +317,10 @@ fn main() {
         stepper.lock().unwrap().set_capture_config(capture.clone());
     }
 
-    #[cfg(target_os = "windows")]
-    let mut win_capture_context: Option<Arc<WinCaptureContext>> = None;
-    #[cfg(target_os = "windows")]
-    let mut win_caps: Option<ActiveCaptureCaps> = None;
+    #[allow(unused_mut)]
+    let mut accelerated_context_present = false;
+    #[allow(unused_mut)]
+    let mut accelerated_caps: Option<ActiveCaptureCaps> = None;
     #[cfg(target_os = "windows")]
     if args.mode == WorkerMode::Render
         && capture.capture_mode != CaptureMode::Cpu
@@ -336,8 +340,9 @@ fn main() {
                     config: capture.clone(),
                 });
                 install_win_capture_context(Arc::clone(&ctx));
-                win_capture_context = Some(ctx);
-                win_caps = Some(ActiveCaptureCaps {
+                accelerated_context_present = true;
+                let _ = ctx;
+                accelerated_caps = Some(ActiveCaptureCaps {
                     backend: "win-d3d11".to_string(),
                     pix_fmt,
                     frame_bytes: pix_fmt.frame_bytes(args.width, args.height).unwrap_or(0),
@@ -349,7 +354,7 @@ fn main() {
                 if capture.capture_mode == CaptureMode::Gpu {
                     fail_and_exit(&progress, err);
                 } else {
-                    win_caps = Some(ActiveCaptureCaps {
+                    accelerated_caps = Some(ActiveCaptureCaps {
                         backend: "cpu-onpaint".to_string(),
                         pix_fmt: PixelFormat::Bgra8,
                         frame_bytes: (args.width as usize)
@@ -361,6 +366,72 @@ fn main() {
                 }
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    if args.mode == WorkerMode::Render
+        && capture.capture_mode != CaptureMode::Cpu
+        && args.backend.is_gpu()
+    {
+        let pix_fmt = if capture.transparent {
+            PixelFormat::Bgra8
+        } else {
+            PixelFormat::Nv12
+        };
+        match LinuxDmaBufCaptureBackend::new(args.width, args.height, pix_fmt, args.fps) {
+            Ok(backend) => {
+                let backend = Arc::new(Mutex::new(backend));
+                let ctx = Arc::new(LinuxCaptureContext {
+                    backend,
+                    shm: shm.clone(),
+                    config: capture.clone(),
+                });
+                install_linux_capture_context(Arc::clone(&ctx));
+                accelerated_context_present = true;
+                let _ = ctx;
+                accelerated_caps = Some(ActiveCaptureCaps {
+                    backend: "linux-dmabuf".to_string(),
+                    pix_fmt: planned_pixel_format(&capture, args.backend.is_gpu()),
+                    frame_bytes: planned_pixel_format(&capture, args.backend.is_gpu())
+                        .frame_bytes(args.width, args.height)
+                        .unwrap_or(0),
+                    begin_frame_active: true,
+                    fallback_reason: None,
+                });
+            }
+            Err(err) => {
+                if capture.capture_mode == CaptureMode::Gpu {
+                    fail_and_exit(&progress, err);
+                } else {
+                    accelerated_caps = Some(ActiveCaptureCaps {
+                        backend: "cpu-onpaint".to_string(),
+                        pix_fmt: PixelFormat::Bgra8,
+                        frame_bytes: (args.width as usize)
+                            .saturating_mul(args.height as usize)
+                            .saturating_mul(4),
+                        begin_frame_active: true,
+                        fallback_reason: Some(err.message),
+                    });
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    if capture.capture_mode == CaptureMode::Gpu && !accelerated_context_present {
+        let reason = accelerated_caps
+            .as_ref()
+            .and_then(|c| c.fallback_reason.clone())
+            .unwrap_or_else(|| "no GPU capture backend probe succeeded on this host.".to_string());
+        fail_and_exit(
+            &progress,
+            StructuredError::new(
+                ErrorCode::InvalidArguments,
+                format!("--capture-mode gpu requested, but GPU capture backend is unavailable: {reason}"),
+                "Use --capture-mode auto or cpu, or run on a host with a supported GPU capture backend.",
+                false,
+            ),
+        );
     }
 
     let mut cef_app = WorkerApp::new(args.backend, args.bridge_mode, Arc::clone(&pump_signal));
@@ -399,16 +470,7 @@ fn main() {
         );
     }
 
-    let shared_texture_enabled = {
-        #[cfg(target_os = "windows")]
-        {
-            win_capture_context.is_some() as i32
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            0
-        }
-    };
+    let shared_texture_enabled = accelerated_context_present as i32;
     let window_info = WindowInfo {
         windowless_rendering_enabled: 1,
         external_begin_frame_enabled: 1,
@@ -485,9 +547,8 @@ fn main() {
             begin_frame_active: true,
             fallback_reason: capture.fallback_reason(),
         };
-        #[cfg(target_os = "windows")]
-        if let Some(win_caps) = win_caps {
-            caps = win_caps;
+        if let Some(accel_caps) = accelerated_caps {
+            caps = accel_caps;
         }
         progress.lock().unwrap().send(&WorkerMessage::WorkerReady {
             tabs: tab_count,

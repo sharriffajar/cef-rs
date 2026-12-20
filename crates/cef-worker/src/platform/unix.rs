@@ -357,6 +357,9 @@ pub mod shm {
         #[cfg(target_os = "linux")]
         #[test]
         fn worker_shm_fstat_rejects_undersized_memfd_and_writes_valid_slots() {
+            let _fd_guard = crate::platform::FD_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let name = CString::new("cef-rs-test-shm").unwrap();
             let fd = unsafe {
                 libc::syscall(
