@@ -239,12 +239,31 @@ pub mod shm {
     }
 
     /// Opens the parent-created shared memory: Linux uses `--shm-fd`, macOS uses `--shm-name`.
+    #[allow(dead_code)]
     pub fn open_for_worker(
         shm_fd: Option<i32>,
         shm_name: Option<&str>,
         slot_count: usize,
         width: u32,
         height: u32,
+    ) -> RenderResult<WorkerShm> {
+        open_for_worker_with_format(
+            shm_fd,
+            shm_name,
+            slot_count,
+            width,
+            height,
+            cef_rs_core::PixelFormat::Bgra8,
+        )
+    }
+
+    pub fn open_for_worker_with_format(
+        shm_fd: Option<i32>,
+        shm_name: Option<&str>,
+        slot_count: usize,
+        width: u32,
+        height: u32,
+        _pix_fmt: cef_rs_core::PixelFormat,
     ) -> RenderResult<WorkerShm> {
         #[cfg(target_os = "linux")]
         {

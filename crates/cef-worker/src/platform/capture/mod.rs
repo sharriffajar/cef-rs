@@ -8,6 +8,8 @@ pub use cef_rs_core::CaptureConfig;
 use cef_rs_core::RenderResult;
 
 pub mod cpu_fallback;
+#[cfg(target_os = "windows")]
+pub mod win_d3d11;
 
 /// Descriptor of a frame whose paint is ready to be verified and copied into SHM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +139,208 @@ pub fn sentinel_pixel_is_opaque(paint: &[u8], width: u32, logical_height: u32) -
         .is_some_and(|pixel| pixel[3] == 255)
 }
 
+/// Frame sentinel token used by the worker/JS bridge (`frame + 1` padded to 24 bits, non-zero).
+#[allow(dead_code)]
+pub fn frame_sentinel_token_for(frame: u32) -> u32 {
+    let token = frame.wrapping_add(1) & 0x00FF_FFFF;
+    if token == 0 {
+        1
+    } else {
+        token
+    }
+}
+
+/// Lockstep 3-slot async staging ring shared by GPU capture backends.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const CAPTURE_RING_DEPTH: usize = 3;
+
+#[derive(Debug, Clone)]
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub struct CaptureRing {
+    busy: [bool; CAPTURE_RING_DEPTH],
+    next: usize,
+    pub stale_discards: u64,
+}
+
+impl Default for CaptureRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+impl CaptureRing {
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub fn new() -> Self {
+        Self {
+            busy: [false; CAPTURE_RING_DEPTH],
+            next: 0,
+            stale_discards: 0,
+        }
+    }
+
+    /// Acquires the next free ring slot, wrapping through all 3 slots.
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub fn acquire(&mut self) -> Option<usize> {
+        for offset in 0..CAPTURE_RING_DEPTH {
+            let idx = (self.next + offset) % CAPTURE_RING_DEPTH;
+            if !self.busy[idx] {
+                self.busy[idx] = true;
+                self.next = (idx + 1) % CAPTURE_RING_DEPTH;
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub fn release(&mut self, slot: usize) {
+        if let Some(busy) = self.busy.get_mut(slot) {
+            *busy = false;
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub fn is_busy(&self, slot: usize) -> bool {
+        self.busy.get(slot).copied().unwrap_or(false)
+    }
+}
+
+/// Fenced sentinel verification helper: stale mismatch releases the slot and never invokes copy.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn finalize_capture_slot<F>(
+    ring: &mut CaptureRing,
+    slot: usize,
+    sentinel_token: Option<u32>,
+    expected_token: u32,
+    mut copy_verified: F,
+) -> bool
+where
+    F: FnMut() -> RenderResult<()>,
+{
+    if sentinel_token != Some(expected_token) {
+        ring.stale_discards += 1;
+        ring.release(slot);
+        return false;
+    }
+    let _ = copy_verified();
+    ring.release(slot);
+    true
+}
+
+/// Decodes a DXGI BGRA 4-byte sentinel readback: bytes are (B, G, R, A) and alpha must be 255.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn decode_dxgi_sentinel_bgra(pixel: [u8; 4]) -> Option<u32> {
+    if pixel[3] != 255 {
+        return None;
+    }
+    Some(((pixel[0] as u32) << 16) | ((pixel[1] as u32) << 8) | (pixel[2] as u32))
+}
+
+/// Packs pitched BGRA staging rows into tightly packed BGRA (optionally straight-alpha via LUT).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn pack_bgra_to_shm(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    row_pitch: usize,
+    dst: &mut [u8],
+    unpremultiply: bool,
+) -> RenderResult<()> {
+    let row_bytes = width as usize * 4;
+    let required = row_bytes * height as usize;
+    if row_pitch < row_bytes || src.len() < row_pitch.saturating_mul(height as usize) {
+        return Err(cef_rs_core::StructuredError::new(
+            cef_rs_core::ErrorCode::InternalError,
+            format!(
+                "Invalid pitched BGRA staging layout: src={} bytes, row_pitch={row_pitch}, need {row_bytes}x{height}.",
+                src.len()
+            ),
+            "Verify D3D11 mapped subresource RowPitch and dimensions.",
+            false,
+        ));
+    }
+    if dst.len() != required {
+        return Err(cef_rs_core::StructuredError::new(
+            cef_rs_core::ErrorCode::InternalError,
+            format!(
+                "BGRA destination size mismatch: got {}, expected {required}.",
+                dst.len()
+            ),
+            "Verify negotiated frame_bytes and dimensions.",
+            false,
+        ));
+    }
+    for y in 0..height as usize {
+        let src_row = &src[y * row_pitch..y * row_pitch + row_bytes];
+        let dst_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
+        if unpremultiply {
+            unpremultiply_bgra_to_bgra(src_row, dst_row);
+        } else {
+            dst_row.copy_from_slice(src_row);
+        }
+    }
+    Ok(())
+}
+
+/// Packs pitched NV12 Y/UV planes into tightly packed NV12 (`Y: H*W`, `UV: H/2*W`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn pack_nv12_to_shm(
+    y_src: &[u8],
+    uv_src: &[u8],
+    width: u32,
+    height: u32,
+    row_pitch: usize,
+    dst: &mut [u8],
+) -> RenderResult<()> {
+    let w = width as usize;
+    let h = height as usize;
+    if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return Err(cef_rs_core::StructuredError::new(
+            cef_rs_core::ErrorCode::InvalidArguments,
+            format!("NV12 requires even dimensions, got {width}x{height}."),
+            "Use even width and height.",
+            false,
+        ));
+    }
+    let required = w * h * 3 / 2;
+    if row_pitch < w
+        || y_src.len() < row_pitch.saturating_mul(h)
+        || uv_src.len() < row_pitch.saturating_mul(h / 2)
+    {
+        return Err(cef_rs_core::StructuredError::new(
+            cef_rs_core::ErrorCode::InternalError,
+            format!(
+                "Invalid pitched NV12 staging layout: row_pitch={row_pitch}, Y={} bytes, UV={} bytes, need {w}x{h}.",
+                y_src.len(),
+                uv_src.len()
+            ),
+            "Verify D3D11 mapped NV12 RowPitch and dimensions.",
+            false,
+        ));
+    }
+    if dst.len() != required {
+        return Err(cef_rs_core::StructuredError::new(
+            cef_rs_core::ErrorCode::InternalError,
+            format!(
+                "NV12 destination size mismatch: got {}, expected {required}.",
+                dst.len()
+            ),
+            "Verify negotiated frame_bytes and dimensions.",
+            false,
+        ));
+    }
+    for y in 0..h {
+        dst[y * w..(y + 1) * w].copy_from_slice(&y_src[y * row_pitch..y * row_pitch + w]);
+    }
+    let uv_base = w * h;
+    for y in 0..h / 2 {
+        let d = uv_base + y * w;
+        dst[d..d + w].copy_from_slice(&uv_src[y * row_pitch..y * row_pitch + w]);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,5 +386,96 @@ mod tests {
         assert_eq!(dst[3], 128);
         assert_eq!(&dst[4..8], &[0, 0, 0, 0]);
         assert_eq!(&dst[8..12], &[0, 10, 20, 255]);
+    }
+    #[test]
+    fn nv12_and_bgra_row_pitch_packing_handles_padding() {
+        // NV12 4x4: Y row pitch 8 (4 padding), UV row pitch 8 (2 rows).
+        let mut y = vec![0xEEu8; 8 * 4];
+        for row in 0..4 {
+            for col in 0..4 {
+                y[row * 8 + col] = (row * 10 + col) as u8;
+            }
+        }
+        let mut uv = vec![0xDDu8; 8 * 2];
+        for row in 0..2 {
+            for col in 0..4 {
+                uv[row * 8 + col] = 0x80 + (row * 4 + col) as u8;
+            }
+        }
+        let mut nv12 = vec![0u8; 4 * 4 * 3 / 2];
+        pack_nv12_to_shm(&y, &uv, 4, 4, 8, &mut nv12).unwrap();
+        assert_eq!(&nv12[0..4], &[0, 1, 2, 3]);
+        assert_eq!(&nv12[16..20], &[0x80, 0x81, 0x82, 0x83]);
+        assert_eq!(nv12.len(), 24);
+
+        // BGRA 2x2 with pitch 12 (4 bytes padding); premultiplied alpha unpremultiplied.
+        let mut src = vec![0xAAu8; 12 * 2];
+        src[0..4].copy_from_slice(&[128, 128, 128, 128]);
+        src[4..8].copy_from_slice(&[10, 20, 30, 255]);
+        src[12..16].copy_from_slice(&[0, 0, 0, 0]);
+        src[16..20].copy_from_slice(&[1, 2, 3, 255]);
+        let mut bgra = vec![0u8; 2 * 2 * 4];
+        pack_bgra_to_shm(&src, 2, 2, 12, &mut bgra, true).unwrap();
+        assert_eq!(&bgra[0..4], &[255, 255, 255, 128]);
+        assert_eq!(&bgra[4..8], &[10, 20, 30, 255]);
+        assert_eq!(&bgra[8..12], &[0, 0, 0, 0]);
+        assert_eq!(&bgra[12..16], &[1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn dxgi_bgra_sentinel_decoding_validates_alpha_and_token() {
+        let token = frame_token_for_test(42);
+        let pixel = [
+            ((token >> 16) & 0xFF) as u8,
+            ((token >> 8) & 0xFF) as u8,
+            (token & 0xFF) as u8,
+            255,
+        ];
+        assert_eq!(decode_dxgi_sentinel_bgra(pixel), Some(token));
+        let mut translucent = pixel;
+        translucent[3] = 254;
+        assert_eq!(decode_dxgi_sentinel_bgra(translucent), None);
+    }
+
+    fn frame_token_for_test(frame: u32) -> u32 {
+        let token = frame.wrapping_add(1) & 0x00FF_FFFF;
+        if token == 0 {
+            1
+        } else {
+            token
+        }
+    }
+
+    #[test]
+    fn three_slot_ring_wraps_and_stale_mismatch_never_copies() {
+        let mut ring = CaptureRing::new();
+        assert_eq!(ring.acquire(), Some(0));
+        assert_eq!(ring.acquire(), Some(1));
+        assert_eq!(ring.acquire(), Some(2));
+        assert_eq!(ring.acquire(), None);
+        assert!(ring.is_busy(1));
+        ring.release(1);
+        assert_eq!(ring.acquire(), Some(1));
+        assert_eq!(ring.acquire(), None);
+
+        let copied = std::cell::Cell::new(0);
+        let stale = finalize_capture_slot(&mut ring, 0, Some(999), 42, || {
+            copied.set(copied.get() + 1);
+            Ok(())
+        });
+        assert!(!stale);
+        assert_eq!(copied.get(), 0, "stale mismatch must never copy to SHM");
+        assert!(!ring.is_busy(0));
+        assert_eq!(ring.stale_discards, 1);
+
+        let ok = finalize_capture_slot(&mut ring, 2, Some(42), 42, || {
+            copied.set(copied.get() + 1);
+            Ok(())
+        });
+        assert!(ok);
+        assert_eq!(copied.get(), 1);
+        assert!(!ring.is_busy(2));
+        // Wrap back around to slot 0 after release.
+        assert_eq!(ring.acquire(), Some(2));
     }
 }
