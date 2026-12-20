@@ -19,9 +19,17 @@ Deterministic, AI-first headless video renderer for Three.js, WebGL2, and Remoti
 - **CPU default (ANGLE SwiftShader):** deterministic headless rendering on Linux `x86_64`, Linux `ARM64`, Windows `x86_64`, and macOS Apple Silicon (`arm64`). Supports vanilla Three.js / WebGL2 scenes via `window.__RENDER_BRIDGE__` and Remotion compositions via `js-bridge/remotion-adapter.js` (`delayRender`/`continueRender` handle draining).
 - **GPU-ready architecture:** Hardware WebGL backends (`gpu-vulkan`, `gpu-egl`, `gpu-d3d11`, `gpu-metal`) with multi-vendor hardware H.264 auto-probe and safe `libx264` fallback in `ffmpeg_pipe`.
 
-## Installation (Prebuilt Release v0.2.0)
+## v0.2.1 Highlights
 
-All archives are attached to the [`v0.2.0` GitHub Release](https://github.com/sharriffajar/cef-rs/releases/tag/v0.2.0). Each archive contains `cef-rs-renderer`, `cef-rs-worker`, `js-bridge/`, `scripts/`, `assets/icon.svg`, `README.md`, and `LICENSE`.
+- **Zero-config `cef-runtime` auto-detection:** when neither `--cef-dir` nor `CEF_PATH` is set, both `doctor --json` and render automatically find `<exe_dir>/cef-runtime` or `./cef-runtime` before falling back to `<exe_dir>` and `.cef/<platform>`.
+- **Vendor-prioritized FFmpeg hardware encoder probing:** active `256x256` probes try the detected GPU vendor first — AMD/Radeon → `h264_amf`, NVIDIA → `h264_nvenc`, Intel → `h264_qsv`, macOS → `h264_videotoolbox` — and stop at the first passing encoder.
+- **Accurate `doctor --json` on non-NVIDIA hosts:** `has_nvenc` is now `true` only when NVENC is actually verified, eliminating the false positive some AMD/Intel hosts saw with `ffmpeg-essentials`.
+- **Fixed Windows `render-frame` teardown:** loopback TCP IPC now flushes and shuts down cleanly, and post-frame `WSAECONNRESET` (`os error 10054`) is treated as clean worker termination instead of `INTERNAL_ERROR`.
+- **Resilient CEF downloads and updated examples:** `scripts/download-cef.ps1` and `scripts/download-cef.sh` resume and retry downloads (`curl -C - --retry 5 --retry-delay 2` + PowerShell fallback loop), and the Quick Start render examples use `--workers 1` (recommended for single-iGPU laptops).
+
+## Installation (Prebuilt Release v0.2.1)
+
+All archives are attached to the [`v0.2.1` GitHub Release](https://github.com/sharriffajar/cef-rs/releases/tag/v0.2.1). Each archive contains `cef-rs-renderer`, `cef-rs-worker`, `js-bridge/`, `scripts/`, `assets/icon.svg`, `README.md`, and `LICENSE`.
 
 ### Linux x86_64
 
@@ -33,8 +41,8 @@ sudo apt-get update && sudo apt-get install -y \
   libxcb1 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
   libpango-1.0-0 libcairo2 fontconfig fonts-liberation ffmpeg
 
-# 2. Download and extract the v0.2.0 prebuilt release
-curl -fLO https://github.com/sharriffajar/cef-rs/releases/download/v0.2.0/cef-rs-linux-x86_64.tar.gz
+# 2. Download and extract the v0.2.1 prebuilt release
+curl -fLO https://github.com/sharriffajar/cef-rs/releases/download/v0.2.1/cef-rs-linux-x86_64.tar.gz
 tar -xzf cef-rs-linux-x86_64.tar.gz
 cd cef-rs-renderer
 
@@ -57,8 +65,8 @@ sudo apt-get update && sudo apt-get install -y \
   libxcb1 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
   libpango-1.0-0 libcairo2 fontconfig fonts-liberation ffmpeg
 
-# 2. Download and extract the v0.2.0 prebuilt release
-curl -fLO https://github.com/sharriffajar/cef-rs/releases/download/v0.2.0/cef-rs-linux-arm64.tar.gz
+# 2. Download and extract the v0.2.1 prebuilt release
+curl -fLO https://github.com/sharriffajar/cef-rs/releases/download/v0.2.1/cef-rs-linux-arm64.tar.gz
 tar -xzf cef-rs-linux-arm64.tar.gz
 cd cef-rs-renderer
 
@@ -78,10 +86,10 @@ Run these commands in PowerShell:
 winget install --id Gyan.FFmpeg -e
 ffmpeg -version
 
-# 2. Download and extract the v0.2.0 prebuilt release
-Invoke-WebRequest -Uri "https://github.com/sharriffajar/cef-rs/releases/download/v0.2.0/cef-rs-windows-x86_64.zip" -OutFile "cef-rs-windows-x86_64.zip"
-Expand-Archive -Path "cef-rs-windows-x86_64.zip" -DestinationPath "cef-rs-v0.2.0" -Force
-cd cef-rs-v0.2.0
+# 2. Download and extract the v0.2.1 prebuilt release
+Invoke-WebRequest -Uri "https://github.com/sharriffajar/cef-rs/releases/download/v0.2.1/cef-rs-windows-x86_64.zip" -OutFile "cef-rs-windows-x86_64.zip"
+Expand-Archive -Path "cef-rs-windows-x86_64.zip" -DestinationPath "cef-rs-v0.2.1" -Force
+cd cef-rs-v0.2.1
 
 # 3. Download CEF (windows64) into .\cef-runtime (auto-detected; no CEF_PATH required)
 .\scripts\download-cef.ps1
@@ -100,8 +108,8 @@ Notes:
 # 1. Install FFmpeg
 brew install ffmpeg
 
-# 2. Download and extract the v0.2.0 prebuilt release
-curl -fLO https://github.com/sharriffajar/cef-rs/releases/download/v0.2.0/cef-rs-macos-arm64.tar.gz
+# 2. Download and extract the v0.2.1 prebuilt release
+curl -fLO https://github.com/sharriffajar/cef-rs/releases/download/v0.2.1/cef-rs-macos-arm64.tar.gz
 tar -xzf cef-rs-macos-arm64.tar.gz
 cd cef-rs-renderer
 
@@ -126,7 +134,7 @@ mkdir -p out
   --allow-file-root "$PWD/js-bridge" \
   --url "file://$PWD/js-bridge/test-scene.html" \
   --width 1280 --height 720 --fps 30 --total-frames 60 \
-  --workers 2 --output out/test-scene.mp4 \
+  --workers 1 --output out/test-scene.mp4 \
   --progress-format none --overwrite --json
 ```
 
@@ -138,9 +146,11 @@ New-Item -ItemType Directory -Force out | Out-Null
   --allow-file-root "$PWD\js-bridge" `
   --url "file:///$($PWD.Path.Replace('\','/'))/js-bridge/test-scene.html" `
   --width 1280 --height 720 --fps 30 --total-frames 60 `
-  --workers 2 --output "out\test-scene.mp4" `
+  --workers 1 --output "out\test-scene.mp4" `
   --progress-format none --overwrite --json
 ```
+
+Use `--workers 1` on single-iGPU laptops (for example AMD Radeon integrated graphics) to avoid GPU/VRAM contention; increase `--workers` only on multi-core CPU SwiftShader hosts or multi-GPU machines.
 
 ## Build from Source
 
@@ -162,7 +172,7 @@ cargo test --release -p cef-rs-worker
 
 ## Cross-Platform Support & Setup
 
-`v0.2.0` supports four release targets through one platform abstraction layer (`platform::shm`, `platform::ipc`, `platform::process`, `platform::cef_env`):
+`v0.2.1` supports four release targets through one platform abstraction layer (`platform::shm`, `platform::ipc`, `platform::process`, `platform::cef_env`):
 
 | Target | CI runner | Release archive | CEF download | CEF runtime & render backends |
 |---|---|---|---|---|
@@ -243,7 +253,7 @@ vulkaninfo --summary           # Vulkan device check
 
 ./cef-rs-renderer render --url "file://$PWD/js-bridge/test-scene.html" \
   --allow-file-root "$PWD/js-bridge" --width 1920 --height 1080 --fps 30 --total-frames 120 \
-  --backend gpu-vulkan --workers 2 --output /tmp/gpu.mp4 --cef-dir "$CEF_PATH" --overwrite --json
+  --backend gpu-vulkan --workers 1 --output /tmp/gpu.mp4 --cef-dir "$CEF_PATH" --overwrite --json
 ```
 
 If `doctor --json` lists `/dev/dri/renderD*` or `/dev/nvidia*` in `gpu_devices`, start with `--backend gpu-vulkan`. NVIDIA containers and hosts need the NVIDIA driver and `nvidia-container-toolkit` (or host driver exposure) so `/dev/nvidia*` is visible.
@@ -272,7 +282,7 @@ If `doctor --json` lists `/dev/dri/renderD*` or `/dev/nvidia*` in `gpu_devices`,
      --allow-file-root "$PWD/js-bridge" \
      --url "file://$PWD/js-bridge/test-scene.html" \
      --width 1920 --height 1080 --fps 30 --total-frames 120 \
-     --workers 2 --backend gpu-vulkan \
+     --workers 1 --backend gpu-vulkan \
      --output /tmp/gpu.mp4 --cef-dir "$CEF_PATH" \
      --overwrite --json
    ```
@@ -280,7 +290,7 @@ If `doctor --json` lists `/dev/dri/renderD*` or `/dev/nvidia*` in `gpu_devices`,
 
 ### Native Windows / macOS
 
-Native Windows x86_64 and macOS Apple Silicon are supported in `v0.2.0` with platform-native shared memory, IPC, process supervision, and CEF loading (see [Cross-Platform Support & Setup](#cross-platform-support--setup)). On Windows, `doctor --json` auto-detects `h264_amf`/`h264_nvenc`/`h264_qsv` (vendor-prioritized by detected GPU strings) and rendering supports `--backend gpu-d3d11`, `--backend gpu-vulkan`, and SwiftShader. On macOS, `doctor --json` probes `h264_videotoolbox` and rendering supports `--backend gpu-metal` or SwiftShader.
+Native Windows x86_64 and macOS Apple Silicon are supported in `v0.2.1` with platform-native shared memory, IPC, process supervision, and CEF loading (see [Cross-Platform Support & Setup](#cross-platform-support--setup)). On Windows, `doctor --json` auto-detects `h264_amf`/`h264_nvenc`/`h264_qsv` (vendor-prioritized by detected GPU strings) and rendering supports `--backend gpu-d3d11`, `--backend gpu-vulkan`, and SwiftShader. On macOS, `doctor --json` probes `h264_videotoolbox` and rendering supports `--backend gpu-metal` or SwiftShader.
 
 ## Benchmarks
 
@@ -306,7 +316,7 @@ Native Windows x86_64 and macOS Apple Silicon are supported in `v0.2.0` with pla
 | `h264_nvenc` vs `libx264` — 1080p 120f, `gpu-vulkan w=1` | 13.23 s / 9.07 fps vs 15.39 s / 7.80 fps | — | — | `h264_nvenc` ~20.8% lower elapsed render time |
 | GPU determinism — `gpu-vulkan w=4` + `h264_nvenc`, 60f | — | — | 158 MB | **3/3 SHA-256 match**, 0 stale drops |
 
-**Recommendation:** use `--workers 1` for CPU SwiftShader; on GPU hosts use `--backend gpu-egl` or `--backend gpu-vulkan` with `h264_nvenc` (enabled automatically via active probe).
+**Recommendation:** use `--workers 1` for CPU SwiftShader and for single-iGPU laptops (e.g., AMD Radeon 610M); on discrete/multi-GPU hosts use `--backend gpu-egl` or `--backend gpu-vulkan` with the vendor-preferred hardware encoder (enabled automatically via active probe).
 
 ## Container, Proxy, and Disk Notes
 
