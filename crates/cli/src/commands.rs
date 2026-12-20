@@ -610,13 +610,13 @@ mod capture_cli_tests {
                 capture, output, ..
             } => {
                 let res = capture.resolve(&output);
-                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+                #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
                 {
                     let err = res.unwrap_err();
                     assert_eq!(err.code, ErrorCode::InvalidArguments);
                     assert!(err.message.contains("--capture-mode gpu"));
                 }
-                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
                 {
                     assert_eq!(res.unwrap().capture_mode, CaptureMode::Gpu);
                 }

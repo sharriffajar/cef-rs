@@ -23,7 +23,12 @@ pub mod shm {
     unsafe impl Send for WorkerShm {}
     unsafe impl Sync for WorkerShm {}
 
-    fn checked_sizes(slot_count: usize, width: u32, height: u32) -> RenderResult<(usize, usize)> {
+    fn checked_sizes(
+        slot_count: usize,
+        width: u32,
+        height: u32,
+        pix_fmt: cef_rs_core::PixelFormat,
+    ) -> RenderResult<(usize, usize)> {
         if slot_count == 0 || width == 0 || height == 0 {
             return Err(StructuredError::new(
                 ErrorCode::InvalidArguments,
@@ -32,17 +37,14 @@ pub mod shm {
                 false,
             ));
         }
-        let slot_bytes = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|px| px.checked_mul(4))
-            .ok_or_else(|| {
-                StructuredError::new(
-                    ErrorCode::InvalidArguments,
-                    format!("BGRA frame size overflow for {width}x{height}."),
-                    "Use standard video resolutions up to 7680x4320.",
-                    false,
-                )
-            })?;
+        let slot_bytes = pix_fmt.frame_bytes(width, height).ok_or_else(|| {
+            StructuredError::new(
+                ErrorCode::InvalidArguments,
+                format!("Capture frame size overflow for {width}x{height} ({pix_fmt:?})."),
+                "Use standard video resolutions up to 7680x4320.",
+                false,
+            )
+        })?;
         let total_bytes = slot_count.checked_mul(slot_bytes).ok_or_else(|| {
             StructuredError::new(
                 ErrorCode::InvalidArguments,
@@ -60,6 +62,7 @@ pub mod shm {
         slot_count: usize,
         width: u32,
         height: u32,
+        pix_fmt: cef_rs_core::PixelFormat,
     ) -> RenderResult<WorkerShm> {
         if fd < 0 {
             return Err(StructuredError::new(
@@ -69,7 +72,7 @@ pub mod shm {
                 false,
             ));
         }
-        let (slot_bytes, total_bytes) = checked_sizes(slot_count, width, height)?;
+        let (slot_bytes, total_bytes) = checked_sizes(slot_count, width, height, pix_fmt)?;
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(fd, &mut st) } != 0 {
             return Err(StructuredError::new(
@@ -139,8 +142,9 @@ pub mod shm {
         slot_count: usize,
         width: u32,
         height: u32,
+        pix_fmt: cef_rs_core::PixelFormat,
     ) -> RenderResult<WorkerShm> {
-        let (slot_bytes, total_bytes) = checked_sizes(slot_count, width, height)?;
+        let (slot_bytes, total_bytes) = checked_sizes(slot_count, width, height, pix_fmt)?;
         let cname = CString::new(name).map_err(|_| {
             StructuredError::new(
                 ErrorCode::InvalidArguments,
@@ -229,6 +233,7 @@ pub mod shm {
         _slot_count: usize,
         _width: u32,
         _height: u32,
+        pix_fmt: cef_rs_core::PixelFormat,
     ) -> RenderResult<WorkerShm> {
         Err(StructuredError::new(
             ErrorCode::InternalError,
@@ -263,7 +268,7 @@ pub mod shm {
         slot_count: usize,
         width: u32,
         height: u32,
-        _pix_fmt: cef_rs_core::PixelFormat,
+        pix_fmt: cef_rs_core::PixelFormat,
     ) -> RenderResult<WorkerShm> {
         #[cfg(target_os = "linux")]
         {
@@ -276,7 +281,7 @@ pub mod shm {
                     false,
                 )
             })?;
-            map_validated(fd, slot_count, width, height)
+            map_validated(fd, slot_count, width, height, pix_fmt)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -289,7 +294,7 @@ pub mod shm {
                     false,
                 )
             })?;
-            map_validated(name, slot_count, width, height)
+            map_validated(name, slot_count, width, height, pix_fmt)
         }
     }
 
