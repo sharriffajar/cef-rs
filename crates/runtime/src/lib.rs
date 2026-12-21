@@ -11,6 +11,7 @@ pub mod worker_ipc;
 pub use capture::{
     resolve_capture_config, validate_capture_mode, ActiveCaptureCaps, AlphaCodec, AlphaMode,
     BeginFrameMode, CaptureConfig, CaptureMode, PixelFormat,
+    CEF_AMD_SHARED_TEXTURE_FALLBACK_REASON, PINNED_CEF_MAJOR_FOR_CAPTURE,
 };
 pub use doctor::{resolve_cef_dir, run_doctor, DoctorReport};
 pub use orchestrator::{
