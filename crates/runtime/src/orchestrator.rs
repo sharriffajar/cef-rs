@@ -556,7 +556,12 @@ pub fn run_render_job_with_capture(
     let slot_count = dispatcher.window_size + 2;
     // PR 1 negotiates Bgra8 from the CPU OnPaint capture plan; PR 2-4 can switch this to Nv12
     // once a GPU capture backend advertises an NV12 capability capsule.
-    let expected_pix_fmt = cef_rs_core::planned_pixel_format(&capture, job.backend.is_gpu());
+    let expected_pix_fmt = cef_rs_core::planned_pixel_format_with_context(
+        &capture,
+        job.backend.is_gpu(),
+        cef_rs_core::PINNED_CEF_MAJOR_FOR_CAPTURE,
+        cef_rs_encoder::detect_gpu_vendor_strings(),
+    );
     let mut shm_pool =
         ShmPool::new_for_pixel_format(slot_count, job.width, job.height, expected_pix_fmt)?;
 

@@ -18,8 +18,9 @@ use cef::{
     LogSeverity, Settings, WindowInfo,
 };
 use cef_rs_core::{
-    expand_preview_paths, planned_pixel_format, ActiveCaptureCaps, ErrorCode, FrameSink,
-    StructuredError, WorkerCommand, WorkerMessage, WORKER_PROTOCOL_VERSION,
+    cef_amd_guard_fallback_caps, cef_amd_shared_texture_guard_reason, expand_preview_paths,
+    planned_pixel_format, planned_pixel_format_with_context, ActiveCaptureCaps, ErrorCode,
+    FrameSink, StructuredError, WorkerCommand, WorkerMessage, WORKER_PROTOCOL_VERSION,
 };
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use cef_rs_core::{CaptureMode, PixelFormat};
@@ -195,6 +196,12 @@ fn main() {
         Ok(capture) => capture,
         Err(err) => fail_and_exit(&progress, err),
     };
+    let cef_major = cef::sys::CEF_VERSION_MAJOR as u32;
+    let amd_cef_guard_reason = cef_amd_shared_texture_guard_reason(
+        capture.capture_mode,
+        cef_major,
+        cef_rs_encoder::detect_gpu_vendor_strings(),
+    );
     let url = require_arg(
         args.url.clone(),
         "--url",
@@ -225,7 +232,12 @@ fn main() {
             "Launch via cef-rs-renderer.",
             &progress,
         );
-        let planned_pix_fmt = planned_pixel_format(&capture, args.backend.is_gpu());
+        let planned_pix_fmt = planned_pixel_format_with_context(
+            &capture,
+            args.backend.is_gpu(),
+            cef_major,
+            cef_rs_encoder::detect_gpu_vendor_strings(),
+        );
         match platform::shm::open_for_worker_with_format(
             args.shm_fd,
             args.shm_name.as_deref(),
@@ -329,6 +341,7 @@ fn main() {
     if args.mode == WorkerMode::Render
         && capture.capture_mode != CaptureMode::Cpu
         && args.backend.is_gpu()
+        && amd_cef_guard_reason.is_none()
     {
         let pix_fmt = if capture.transparent {
             PixelFormat::Bgra8
@@ -376,6 +389,7 @@ fn main() {
     if args.mode == WorkerMode::Render
         && capture.capture_mode != CaptureMode::Cpu
         && args.backend.is_gpu()
+        && amd_cef_guard_reason.is_none()
     {
         let pix_fmt = if capture.transparent {
             PixelFormat::Bgra8
@@ -425,6 +439,7 @@ fn main() {
     if args.mode == WorkerMode::Render
         && capture.capture_mode != CaptureMode::Cpu
         && args.backend.is_gpu()
+        && amd_cef_guard_reason.is_none()
     {
         let pix_fmt = if capture.transparent {
             PixelFormat::Bgra8
@@ -467,6 +482,23 @@ fn main() {
                     });
                 }
             }
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    if args.mode == WorkerMode::Render && args.backend.is_gpu() && accelerated_caps.is_none() {
+        if let Some(caps) = cef_amd_guard_fallback_caps(
+            args.width,
+            args.height,
+            cef_major,
+            cef_rs_encoder::detect_gpu_vendor_strings(),
+        ) {
+            if let Some(reason) = &caps.fallback_reason {
+                eprintln!("[cef-rs] {reason}");
+            }
+            accelerated_caps = Some(caps);
+        } else if let Some(reason) = amd_cef_guard_reason {
+            eprintln!("[cef-rs] {reason}");
         }
     }
 

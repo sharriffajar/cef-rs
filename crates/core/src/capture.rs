@@ -228,6 +228,26 @@ pub struct ActiveCaptureCaps {
     pub fallback_reason: Option<String>,
 }
 
+/// Immediate CpuOnPaint capability capsule used by the AMD + CEF 156-159 auto guard.
+/// Preserves external begin-frame pumping (`begin_frame_active = true`).
+pub fn cef_amd_guard_fallback_caps(
+    width: u32,
+    height: u32,
+    cef_major: u32,
+    gpu_strings: &[String],
+) -> Option<ActiveCaptureCaps> {
+    let reason = cef_amd_shared_texture_guard_reason(CaptureMode::Auto, cef_major, gpu_strings)?;
+    Some(ActiveCaptureCaps {
+        backend: "cpu-onpaint".to_string(),
+        pix_fmt: PixelFormat::Bgra8,
+        frame_bytes: (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4),
+        begin_frame_active: true,
+        fallback_reason: Some(reason.to_string()),
+    })
+}
+
 impl Default for ActiveCaptureCaps {
     fn default() -> Self {
         Self {
@@ -286,6 +306,53 @@ impl CaptureConfig {
 
 /// Planned capture pixel format for a render backend on the current OS. PR 2 Windows GPU capture
 /// uses NV12 for opaque output and BGRA8 for transparent output; other paths remain BGRA8.
+/// Exact fallback reason emitted when the zero-delay AMD + CEF 156-159 guard trips.
+pub const CEF_AMD_SHARED_TEXTURE_FALLBACK_REASON: &str =
+    "CEF 156-159 shared-texture OSR allocation bug on AMD GPU (upstream CEF #4354); using CpuOnPaint";
+
+/// Pinned CEF major version used by the parent/runtime for capture planning. Worker uses the
+/// compile-time `cef::sys::CEF_VERSION_MAJOR` value, which must match this release pin.
+pub const PINNED_CEF_MAJOR_FOR_CAPTURE: u32 = 158;
+
+pub fn is_amd_gpu_vendor(gpu_strings: &[String]) -> bool {
+    gpu_strings.iter().any(|gpu| {
+        let upper = gpu.to_ascii_uppercase();
+        upper.contains("AMD") || upper.contains("RADEON")
+    })
+}
+
+/// Zero-delay `--capture-mode auto` guard for upstream CEF #4354: CEF 156-159 shared-texture OSR
+/// frame allocation is broken on AMD/Radeon GPUs. Explicit `gpu` mode bypasses this guard so the
+/// accelerated path can still be tested directly.
+pub fn cef_amd_shared_texture_guard_reason(
+    capture_mode: CaptureMode,
+    cef_major: u32,
+    gpu_strings: &[String],
+) -> Option<&'static str> {
+    if capture_mode == CaptureMode::Auto
+        && (156..=159).contains(&cef_major)
+        && is_amd_gpu_vendor(gpu_strings)
+    {
+        Some(CEF_AMD_SHARED_TEXTURE_FALLBACK_REASON)
+    } else {
+        None
+    }
+}
+
+/// Capture-plan pixel format including the AMD + CEF 156-159 auto guard (forces Bgra8/CpuOnPaint
+/// planning before SHM allocation so parent and worker agree without a 5-second probe).
+pub fn planned_pixel_format_with_context(
+    capture: &CaptureConfig,
+    backend_is_gpu: bool,
+    cef_major: u32,
+    gpu_strings: &[String],
+) -> PixelFormat {
+    if cef_amd_shared_texture_guard_reason(capture.capture_mode, cef_major, gpu_strings).is_some() {
+        return PixelFormat::Bgra8;
+    }
+    planned_pixel_format(capture, backend_is_gpu)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptureBackendKind {
     CpuOnPaint,
@@ -424,5 +491,91 @@ mod capture_selection_tests {
         let (ok_kind, reason) = resolve_capture_backend_after_probe(&gpu, true, true).unwrap();
         assert_eq!(ok_kind, kind);
         assert!(reason.is_none());
+    }
+}
+
+#[cfg(test)]
+mod amd_cef_guard_tests {
+    use super::*;
+
+    fn gpu(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn amd_cef_158_auto_immediately_falls_back_to_cpu_onpaint() {
+        let amd = gpu(&["AMD Radeon(TM) Graphics", "AMD Radeon 610M"]);
+        let reason = cef_amd_shared_texture_guard_reason(CaptureMode::Auto, 158, &amd);
+        assert_eq!(
+            reason,
+            Some("CEF 156-159 shared-texture OSR allocation bug on AMD GPU (upstream CEF #4354); using CpuOnPaint")
+        );
+        let caps = cef_amd_guard_fallback_caps(1280, 720, 158, &amd).expect("guard caps");
+        assert_eq!(caps.backend, "cpu-onpaint");
+        assert_eq!(caps.pix_fmt, PixelFormat::Bgra8);
+        assert_eq!(caps.frame_bytes, 1280 * 720 * 4);
+        assert!(caps.begin_frame_active);
+        assert_eq!(caps.fallback_reason.as_deref(), reason);
+        assert!(caps
+            .fallback_reason
+            .as_deref()
+            .unwrap()
+            .contains("CEF #4354"));
+        assert!(cef_amd_guard_fallback_caps(1280, 720, 160, &amd).is_none());
+        let cfg = CaptureConfig::default();
+        assert_eq!(
+            planned_pixel_format_with_context(&cfg, true, 158, &amd),
+            PixelFormat::Bgra8
+        );
+        // Every CEF major in the affected range trips; 155 and 160 do not.
+        for major in 156..=159 {
+            assert!(cef_amd_shared_texture_guard_reason(CaptureMode::Auto, major, &amd).is_some());
+        }
+        assert!(cef_amd_shared_texture_guard_reason(CaptureMode::Auto, 155, &amd).is_none());
+        assert!(cef_amd_shared_texture_guard_reason(CaptureMode::Auto, 160, &amd).is_none());
+    }
+
+    #[test]
+    fn amd_cef_160_auto_allows_accelerated_capture() {
+        let amd = gpu(&["AMD Radeon 610M"]);
+        assert_eq!(
+            cef_amd_shared_texture_guard_reason(CaptureMode::Auto, 160, &amd),
+            None
+        );
+        // No forced Bgra8 override: falls through to normal planned format for this host.
+        assert_eq!(
+            planned_pixel_format_with_context(&CaptureConfig::default(), true, 160, &amd),
+            planned_pixel_format(&CaptureConfig::default(), true)
+        );
+    }
+
+    #[test]
+    fn nvidia_and_intel_cef_158_auto_allow_accelerated_capture() {
+        for vendor in [
+            gpu(&["NVIDIA GeForce RTX 4060 Laptop GPU"]),
+            gpu(&["Intel(R) UHD Graphics"]),
+        ] {
+            assert_eq!(
+                cef_amd_shared_texture_guard_reason(CaptureMode::Auto, 158, &vendor),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn amd_cef_158_gpu_mode_stays_strict_and_attempts_accelerated_capture() {
+        let amd = gpu(&["AMD Radeon 610M"]);
+        assert_eq!(
+            cef_amd_shared_texture_guard_reason(CaptureMode::Gpu, 158, &amd),
+            None
+        );
+        let cfg = CaptureConfig {
+            capture_mode: CaptureMode::Gpu,
+            ..CaptureConfig::default()
+        };
+        assert_eq!(
+            planned_pixel_format_with_context(&cfg, true, 158, &amd),
+            planned_pixel_format(&cfg, true)
+        );
     }
 }

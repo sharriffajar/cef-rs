@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "cef-rs-cli"
-version = "0.3.0-rc.2"
+version = "0.3.0-rc.3"
 dependencies = [
  "cef-rs-core",
  "cef-rs-mcp",
@@ -302,7 +302,7 @@ dependencies = [
 
 [[package]]
 name = "cef-rs-core"
-version = "0.3.0-rc.2"
+version = "0.3.0-rc.3"
 dependencies = [
  "proptest",
  "serde",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "cef-rs-encoder"
-version = "0.3.0-rc.2"
+version = "0.3.0-rc.3"
 dependencies = [
  "cef-rs-core",
  "png",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "cef-rs-mcp"
-version = "0.3.0-rc.2"
+version = "0.3.0-rc.3"
 dependencies = [
  "base64 0.22.1",
  "cef-rs-core",
@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "cef-rs-runtime"
-version = "0.3.0-rc.2"
+version = "0.3.0-rc.3"
 dependencies = [
  "cef-rs-core",
  "cef-rs-encoder",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "cef-rs-worker"
-version = "0.3.0-rc.2"
+version = "0.3.0-rc.3"
 dependencies = [
  "ash",
  "cef",
