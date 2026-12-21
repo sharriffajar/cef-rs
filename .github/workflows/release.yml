@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.0-rc.3 or v0.3.0)"
+        description: "Release tag (e.g. v0.3.0)"
         required: true
-        default: "v0.3.0-rc.3"
+        default: "v0.3.0"
 
 permissions:
   contents: write
@@ -170,17 +170,15 @@ jobs:
             - `cef-rs-macos-arm64.tar.gz`
             - `SHA256SUMS.txt`
 
-            ### v0.3.0-rc.3 Highlights
+            ### v0.3.0 Highlights
 
-            - **Zero-delay AMD + CEF 156-159 auto guard (upstream CEF #4354):** when `--capture-mode auto` detects an AMD/Radeon GPU and CEF major 156-159, the worker immediately selects `CpuOnPaint` (`Bgra8`) with `begin_frame_active` preserved and `fallback_reason` `CEF 156-159 shared-texture OSR allocation bug on AMD GPU (upstream CEF #4354); using CpuOnPaint`, avoiding the 5 s first-frame probe and Chromium's `OOM?` stderr while keeping `OnAcceleratedPaint` + `FirstFrameGuard` on CEF >= 160 and non-AMD GPUs. Explicit `--capture-mode gpu` bypasses the guard and remains strict.
-            - **Preserved rc.2 fixes:** even `H+2` sentinel viewport with 4×1 opaque sentinel at row `H`, Windows D3D11 GPU flag audit, and automatic `CpuOnPaint` fallback after a 5 s accelerated first-frame probe timeout.
+            - **Stable release:** `v0.3.0` promotes the `v0.3.0-rc.*` line to the latest stable release, with prebuilt archives for Linux x86_64, Linux ARM64, Windows x86_64, and macOS Apple Silicon.
+            - **Transparent alpha output (`--transparent`):** WebM VP9 (`yuva420p`), ProRes 4444 (`yuva444p10le`), FFV1 (`bgra`), raw RGBA (`raw-rgba`), and PNG sequences, with a branchless straight-alpha un-premultiply LUT (`--alpha-mode straight`, default) and fail-fast rejection of `.mp4`/`.m4v`/H.264 output.
+            - **GPU accelerated capture & lockstep stepping (`--capture-mode auto|gpu|cpu`, `--begin-frame-mode auto|external|raf`):** Windows D3D11 (`OpenSharedResource1` + `ID3D11VideoProcessor` NV12), Linux Vulkan DMA-BUF (`dup(fd)` + SPIR-V NV12), and macOS IOSurface + Metal NV12 backends with `SendExternalBeginFrame` stepping.
+            - **Auto-capture resilience:** a 5 s `FirstFrameGuard` automatically falls back to `CpuOnPaint` when accelerated capture produces no first frame, and a zero-delay AMD + CEF 156–159 guard (`CEF #4354`) selects `CpuOnPaint` immediately on AMD/Radeon GPUs while CEF >= 160 and non-AMD GPUs keep `OnAcceleratedPaint`; explicit `--capture-mode gpu` remains strict.
+            - **Windows OSR reliability:** even `H+2` CEF sentinel viewport with the 4×1 opaque sentinel at row `H`, audited D3D11 GPU flags (`windowless_frame_rate = 60`, no conflicting GPU/compositing flags), and verbose capability diagnostics.
 
-            - **Even `H+2` CEF sentinel viewport:** every valid even output height now maps to an even CEF viewport (`H+2`, e.g. 1280×722 / 1920×1082) with the 4×1 opaque sentinel at `(0..4, H)`, fixing the Windows `FrameSinkVideoCapturer` first-frame `Unable to allocate frame` / `FRAME_TIMEOUT` issue.
-            - **Windows GPU flags audit:** D3D11 ANGLE (`--use-gl=angle --use-angle=d3d11`) is paired with `window_info.shared_texture_enabled = 1`, explicit `windowless_frame_rate = 60`, no conflicting GPU/compositing flags, and verbose view-rect/flag diagnostics.
-            - **Resilient `--capture-mode auto` first-frame fallback:** if accelerated capture yields no first frame within the 5 s probe window, the worker is terminated cleanly and the render automatically re-runs with `CpuOnPaint` (`[cef-rs] accelerated capture received no first frame; falling back to cpu-onpaint`); explicit `--capture-mode gpu` remains strict and fails fast.
-            - **Preserved rc.1 features:** `OnAcceleratedPaint` capture backends (Windows D3D11, Linux Vulkan DMA-BUF, macOS IOSurface/Metal), `--transparent` alpha-preserving output (VP9 `yuva420p`, ProRes 4444, FFV1, raw RGBA/PNG), and additive capture CLI flags.
-
-            Installation steps remain documented against the latest stable `v0.2.1` in `README.md` until the final `v0.3.0` release.
+            Installation steps and CLI examples are documented for stable `v0.3.0` in `README.md` (the Showreel MP4 remains linked to its existing `v0.2.1` asset).
 
             ### Quick Start render (`test-scene.html`)
 
