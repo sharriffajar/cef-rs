@@ -29,20 +29,24 @@ mkdir -p out
 
 ### Showreel Benchmark Table (1920×1080, 30 fps, 450 frames)
 
-**Kaggle NVIDIA Tesla T4** — 4 vCPU, 2× Tesla T4, driver `580.178.04`, `v0.2.1` prebuilt; one verified run per configuration, **450/450 frames decoded by `ffprobe`**, wall time includes process startup/teardown:
+**Kaggle NVIDIA Tesla T4** — 4 vCPU, 2× Tesla T4, driver `580.178.04`, `v0.3.0` prebuilt; one verified run per configuration, **450/450 frames decoded by `ffprobe`**, wall time includes process startup/teardown:
 
-| Configuration | Encoder | Wall time | Eff. FPS | ms/frame | Peak VRAM | Frames | Stale drops | GPU vs CPU |
+| Configuration | Encoder | Wall time | Eff. FPS | ms/frame | Peak VRAM | Frames | Stale drops | Notes |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| `gpu-egl w=1` | `h264_nvenc` | **86.31 s** | **5.21** | **191.8** | 158 MB | 450/450 | 1 | **60.1% faster (2.51× FPS)** |
-| `gpu-vulkan w=2` | `h264_nvenc` | 91.09 s | 4.94 | 202.4 | 158 MB | 450/450 | 4 | **57.9% faster (2.38× FPS)** |
-| `gpu-vulkan w=1` | `h264_nvenc` | 97.96 s | 4.59 | 217.7 | 158 MB | 450/450 | 1 | **54.8% faster (2.21× FPS)** |
-| `cpu-swiftshader w=1` | `libx264` | 216.53 s | 2.08 | 481.2 | 0 MB | 450/450 | 4 | CPU baseline |
+| `gpu-egl w=2` (`v0.3.0`) | `h264_nvenc` | **76.59 s** | **5.88** | **170.2** | 158 MB | 450/450 | 1 | **+11.3% faster than `v0.2.1`'s 86.31 s; 64.6% faster than CPU (2.83× FPS)** |
+| `gpu-egl w=1` (`v0.3.0`) | `h264_nvenc` | 77.10 s | 5.84 | 171.3 | 158 MB | 450/450 | 1 | +10.7% faster than `v0.2.1`'s 86.31 s |
+| `gpu-vulkan w=1` (`v0.3.0`) | `h264_nvenc` | 83.83 s | 5.37 | 186.3 | 158 MB | 450/450 | 1 | 14.4% faster than `v0.2.1`'s 97.96 s |
+| `gpu-vulkan w=2` (`v0.3.0`) | `h264_nvenc` | 93.79 s | 4.80 | 208.4 | 158 MB | 450/450 | 4 | GPU stall due to `ReadPixels`; slower than `gpu-egl w=2` |
+| `gpu-egl w=1` (`v0.2.1` baseline) | `h264_nvenc` | 86.31 s | 5.21 | 191.8 | 158 MB | 450/450 | 1 | Previous fastest |
+| `cpu-swiftshader w=1` (`v0.2.1` baseline) | `libx264` | 216.53 s | 2.08 | 481.2 | 0 MB | 450/450 | 4 | CPU baseline |
 
 **Windows 11 consumer laptop** — AMD Ryzen 3 7320U, Radeon 610M iGPU, 8 GB RAM, `gpu-d3d11` + `h264_amf`:
 
 | Configuration | Wall time | Eff. FPS | ms/frame | Frames | Notes |
 |---|---:|---:|---:|---:|---|
 | `gpu-d3d11` (`h264_amf`) — verified Windows 11 run | 94.5 s | 4.76 | 210 | 450/450 | verified |
+
+**Windows Radeon 610M `v0.3.0` speedup (720p, 60 frames):** on the same AMD Ryzen 3 7320U / Radeon 610M laptop, the `v0.3.0` showreel rendered in **6.92 s** versus **16.88 s** in `v0.2.1` (**~2.4× faster**); the zero-delay AMD + CEF 156–159 guard skips the shared-texture OSR probe under `--capture-mode auto`.
 
 Poster frame 345 (`Frame presisi. Gerak hidup.`) was rendered via `render-frame` (`gpu-egl`, 1920×1080); 2/2 runs produced the identical PNG SHA-256 (`c084a584…`). The lightweight preview committed at `assets/showreel-poster.png` is an optimized 1280×720 PNG (496,714 bytes).
 
@@ -59,6 +63,52 @@ Poster frame 345 (`Frame presisi. Gerak hidup.`) was rendered via `render-frame`
 - **CPU default (ANGLE SwiftShader):** deterministic headless rendering on Linux `x86_64`, Linux `ARM64`, Windows `x86_64`, and macOS Apple Silicon (`arm64`). Supports vanilla Three.js / WebGL2 scenes via `window.__RENDER_BRIDGE__` and Remotion compositions via `js-bridge/remotion-adapter.js` (`delayRender`/`continueRender` handle draining).
 - **GPU-ready architecture:** Hardware WebGL backends (`gpu-vulkan`, `gpu-egl`, `gpu-d3d11`, `gpu-metal`) with multi-vendor hardware H.264 auto-probe and safe `libx264` fallback in `ffmpeg_pipe`.
 
+## v0.3.0 Highlights
+
+- **Transparent alpha output end-to-end (`--transparent`):** WebM VP9 (`yuva420p`), ProRes 4444 (`yuva444p10le`), FFV1 (`bgra`), raw RGBA (`raw-rgba`), and PNG sequences, with a branchless straight-alpha un-premultiply LUT (`--alpha-mode straight`, default) and fail-fast rejection of `.mp4`/`.m4v`/H.264 output before rendering.
+- **GPU accelerated capture & lockstep stepping (`--capture-mode auto|gpu|cpu`, `--begin-frame-mode auto|external|raf`):** Windows D3D11 (`OpenSharedResource1` + `ID3D11VideoProcessor` NV12), Linux Vulkan DMA-BUF (`dup(fd)` + SPIR-V NV12), and macOS IOSurface + Metal NV12 backends with `SendExternalBeginFrame` stepping, a 5 s `FirstFrameGuard` auto-fallback, and a zero-delay AMD + CEF 156–159 guard (`CEF #4354`) that selects `CpuOnPaint` immediately while `gpu` remains strictly opt-in.
+- **Windows OSR reliability:** even `H+2` CEF sentinel viewport with the 4×1 opaque sentinel at row `H`, audited D3D11 GPU flags (`windowless_frame_rate = 60`, no conflicting GPU/compositing flags), and verbose capability diagnostics.
+
+### Transparent Alpha Output (`--transparent`)
+
+```bash
+# WebM VP9 (yuva420p); straight alpha uses the un-premultiply LUT by default
+./cef-rs-renderer render \
+  --allow-file-root "$PWD/js-bridge" \
+  --url "file://$PWD/js-bridge/test-scene.html" \
+  --width 1280 --height 720 --fps 30 --total-frames 60 --workers 1 \
+  --transparent --alpha-codec vp9 --alpha-mode straight \
+  --output out/alpha.webm --overwrite --json
+
+# ProRes 4444 (yuva444p10le): --output out/alpha.mov (auto-infers prores4444)
+# FFV1 (bgra):                --output out/alpha.mkv (auto-infers ffv1)
+# Raw RGBA:                   --alpha-codec raw-rgba --output out/alpha.rgba
+# PNG sequence:               --alpha-codec png --output out/alpha.png
+# Fail-fast: --transparent with .mp4/.m4v/H.264 output is rejected before render.
+```
+
+The scene canvas must use transparency; `--alpha-mode premultiplied` skips the straight-alpha LUT for consumers that expect premultiplied channels.
+
+### GPU Accelerated Capture & Lockstep Stepping
+
+```bash
+# Auto-select GPU capture with external lockstep begin-frame stepping
+# (Windows D3D11 / Linux Vulkan DMA-BUF / macOS IOSurface+Metal)
+./cef-rs-renderer render \
+  --allow-file-root "$PWD/js-bridge" \
+  --url "file://$PWD/js-bridge/test-scene.html" \
+  --width 1280 --height 720 --fps 30 --total-frames 60 --workers 1 \
+  --backend gpu-vulkan --capture-mode auto --begin-frame-mode external \
+  --output out/gpu.mp4 --overwrite --json
+
+# Strict accelerated capture (no auto fallback; fails fast when unavailable)
+#   --backend gpu-d3d11 --capture-mode gpu --begin-frame-mode external
+# CPU OnPaint capture
+#   --capture-mode cpu --begin-frame-mode raf
+```
+
+`--capture-mode auto` falls back to `CpuOnPaint` after a 5 s accelerated first-frame probe timeout, and immediately on AMD/Radeon GPUs with CEF 156–159 (`CEF #4354`) to avoid Chromium `OOM?` stderr; CEF ≥ 160 and non-AMD GPUs keep `OnAcceleratedPaint` enabled, while `--capture-mode gpu` bypasses the AMD auto-guard and remains strict.
+
 ## v0.2.1 Highlights
 
 - **Zero-config `cef-runtime` auto-detection:** when neither `--cef-dir` nor `CEF_PATH` is set, both `doctor --json` and render automatically find `<exe_dir>/cef-runtime` or `./cef-runtime` before falling back to `<exe_dir>` and `.cef/<platform>`.
@@ -67,9 +117,9 @@ Poster frame 345 (`Frame presisi. Gerak hidup.`) was rendered via `render-frame`
 - **Fixed Windows `render-frame` teardown:** loopback TCP IPC now flushes and shuts down cleanly, and post-frame `WSAECONNRESET` (`os error 10054`) is treated as clean worker termination instead of `INTERNAL_ERROR`.
 - **Resilient CEF downloads and updated examples:** `scripts/download-cef.ps1` and `scripts/download-cef.sh` resume and retry downloads (`curl -C - --retry 5 --retry-delay 2` + PowerShell fallback loop), and the Quick Start render examples use `--workers 1` (recommended for single-iGPU laptops).
 
-## Installation (Prebuilt Release v0.2.1)
+## Installation (Prebuilt Release v0.3.0)
 
-All archives are attached to the [`v0.2.1` GitHub Release](https://github.com/sharriffajar/cef-rs/releases/tag/v0.2.1). Each archive contains `cef-rs-renderer`, `cef-rs-worker`, `js-bridge/`, `scripts/`, `assets/icon.svg`, `README.md`, and `LICENSE`.
+All archives are attached to the [`v0.3.0` GitHub Release](https://github.com/sharriffajar/cef-rs/releases/tag/v0.3.0). Each archive contains `cef-rs-renderer`, `cef-rs-worker`, `js-bridge/`, `scripts/`, `assets/icon.svg`, `README.md`, and `LICENSE`.
 
 ### Linux x86_64
 
@@ -81,8 +131,8 @@ sudo apt-get update && sudo apt-get install -y \
   libxcb1 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
   libpango-1.0-0 libcairo2 fontconfig fonts-liberation ffmpeg
 
-# 2. Download and extract the v0.2.1 prebuilt release
-curl -fLO https://github.com/sharriffajar/cef-rs/releases/download/v0.2.1/cef-rs-linux-x86_64.tar.gz
+# 2. Download and extract the v0.3.0 prebuilt release
+curl -fLO https://github.com/sharriffajar/cef-rs/releases/download/v0.3.0/cef-rs-linux-x86_64.tar.gz
 tar -xzf cef-rs-linux-x86_64.tar.gz
 cd cef-rs-renderer
 
@@ -105,8 +155,8 @@ sudo apt-get update && sudo apt-get install -y \
   libxcb1 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
   libpango-1.0-0 libcairo2 fontconfig fonts-liberation ffmpeg
 
-# 2. Download and extract the v0.2.1 prebuilt release
-curl -fLO https://github.com/sharriffajar/cef-rs/releases/download/v0.2.1/cef-rs-linux-arm64.tar.gz
+# 2. Download and extract the v0.3.0 prebuilt release
+curl -fLO https://github.com/sharriffajar/cef-rs/releases/download/v0.3.0/cef-rs-linux-arm64.tar.gz
 tar -xzf cef-rs-linux-arm64.tar.gz
 cd cef-rs-renderer
 
@@ -126,10 +176,10 @@ Run these commands in PowerShell:
 winget install --id Gyan.FFmpeg -e
 ffmpeg -version
 
-# 2. Download and extract the v0.2.1 prebuilt release
-Invoke-WebRequest -Uri "https://github.com/sharriffajar/cef-rs/releases/download/v0.2.1/cef-rs-windows-x86_64.zip" -OutFile "cef-rs-windows-x86_64.zip"
-Expand-Archive -Path "cef-rs-windows-x86_64.zip" -DestinationPath "cef-rs-v0.2.1" -Force
-cd cef-rs-v0.2.1
+# 2. Download and extract the v0.3.0 prebuilt release
+Invoke-WebRequest -Uri "https://github.com/sharriffajar/cef-rs/releases/download/v0.3.0/cef-rs-windows-x86_64.zip" -OutFile "cef-rs-windows-x86_64.zip"
+Expand-Archive -Path "cef-rs-windows-x86_64.zip" -DestinationPath "cef-rs-v0.3.0" -Force
+cd cef-rs-v0.3.0
 
 # 3. Download CEF (windows64) into .\cef-runtime (auto-detected; no CEF_PATH required)
 .\scripts\download-cef.ps1
@@ -148,8 +198,8 @@ Notes:
 # 1. Install FFmpeg
 brew install ffmpeg
 
-# 2. Download and extract the v0.2.1 prebuilt release
-curl -fLO https://github.com/sharriffajar/cef-rs/releases/download/v0.2.1/cef-rs-macos-arm64.tar.gz
+# 2. Download and extract the v0.3.0 prebuilt release
+curl -fLO https://github.com/sharriffajar/cef-rs/releases/download/v0.3.0/cef-rs-macos-arm64.tar.gz
 tar -xzf cef-rs-macos-arm64.tar.gz
 cd cef-rs-renderer
 
@@ -212,7 +262,7 @@ cargo test --release -p cef-rs-worker
 
 ## Cross-Platform Support & Setup
 
-`v0.2.1` supports four release targets through one platform abstraction layer (`platform::shm`, `platform::ipc`, `platform::process`, `platform::cef_env`):
+`v0.3.0` supports four release targets through one platform abstraction layer (`platform::shm`, `platform::ipc`, `platform::process`, `platform::cef_env`):
 
 | Target | CI runner | Release archive | CEF download | CEF runtime & render backends |
 |---|---|---|---|---|
@@ -330,7 +380,7 @@ If `doctor --json` lists `/dev/dri/renderD*` or `/dev/nvidia*` in `gpu_devices`,
 
 ### Native Windows / macOS
 
-Native Windows x86_64 and macOS Apple Silicon are supported in `v0.2.1` with platform-native shared memory, IPC, process supervision, and CEF loading (see [Cross-Platform Support & Setup](#cross-platform-support--setup)). On Windows, `doctor --json` auto-detects `h264_amf`/`h264_nvenc`/`h264_qsv` (vendor-prioritized by detected GPU strings) and rendering supports `--backend gpu-d3d11`, `--backend gpu-vulkan`, and SwiftShader. On macOS, `doctor --json` probes `h264_videotoolbox` and rendering supports `--backend gpu-metal` or SwiftShader.
+Native Windows x86_64 and macOS Apple Silicon are supported in `v0.3.0` with platform-native shared memory, IPC, process supervision, and CEF loading (see [Cross-Platform Support & Setup](#cross-platform-support--setup)). On Windows, `doctor --json` auto-detects `h264_amf`/`h264_nvenc`/`h264_qsv` (vendor-prioritized by detected GPU strings) and rendering supports `--backend gpu-d3d11`, `--backend gpu-vulkan`, and SwiftShader. On macOS, `doctor --json` probes `h264_videotoolbox` and rendering supports `--backend gpu-metal` or SwiftShader.
 
 ## Benchmarks
 
