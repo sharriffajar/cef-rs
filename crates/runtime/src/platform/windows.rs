@@ -418,6 +418,9 @@ pub mod cef_platform {
         }
     }
 
+    pub fn maybe_configure_nvidia_egl_env(_cmd: &mut Command, _cache_dir: &Path, _args: &[String]) {
+    }
+
     pub fn cef_library_present(cef_dir: &Path) -> bool {
         cef_dir.join("libcef.dll").is_file()
     }

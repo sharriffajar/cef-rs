@@ -5,9 +5,10 @@ use std::path::Path;
 
 pub use cef_rs_core::{
     cef_amd_guard_fallback_caps, cef_amd_shared_texture_guard_reason, is_amd_gpu_vendor,
-    planned_pixel_format, planned_pixel_format_with_context, ActiveCaptureCaps, AlphaCodec,
-    AlphaMode, BeginFrameMode, CaptureConfig, CaptureMode, PixelFormat,
-    CEF_AMD_SHARED_TEXTURE_FALLBACK_REASON, PINNED_CEF_MAJOR_FOR_CAPTURE,
+    nv12_capture_dimensions_supported, planned_pixel_format, planned_pixel_format_for_job,
+    planned_pixel_format_with_context, ActiveCaptureCaps, AlphaCodec, AlphaMode, BeginFrameMode,
+    CaptureConfig, CaptureMode, PixelFormat, CEF_AMD_SHARED_TEXTURE_FALLBACK_REASON,
+    PINNED_CEF_MAJOR_FOR_CAPTURE,
 };
 
 fn invalid(message: impl Into<String>, hint: impl Into<String>) -> StructuredError {

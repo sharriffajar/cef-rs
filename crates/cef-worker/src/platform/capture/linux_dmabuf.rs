@@ -95,7 +95,21 @@ struct Slot {
 struct TransientImage {
     view: vk::ImageView,
     image: vk::Image,
-    memory: vk::DeviceMemory,
+    memories: Vec<vk::DeviceMemory>,
+}
+
+unsafe fn destroy_transient_image(device: &ash::Device, transient: TransientImage) {
+    if transient.view != vk::ImageView::null() {
+        device.destroy_image_view(transient.view, None);
+    }
+    if transient.image != vk::Image::null() {
+        device.destroy_image(transient.image, None);
+    }
+    for memory in transient.memories {
+        if memory != vk::DeviceMemory::null() {
+            device.free_memory(memory, None);
+        }
+    }
 }
 
 unsafe impl Send for Shared {}
@@ -106,8 +120,10 @@ struct Shared {
     instance: ash::Instance,
     physical: vk::PhysicalDevice,
     device: ash::Device,
+    queue_family: u32,
     queue: vk::Queue,
     command_pool: vk::CommandPool,
+    descriptor_set_layout: vk::DescriptorSetLayout,
     descriptor_pool: vk::DescriptorPool,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
@@ -152,12 +168,125 @@ pub struct LinuxDmaBufCaptureBackend {
     active: Option<ActivePaint>,
 }
 
-fn required_extensions() -> [&'static CStr; 3] {
+/// Required Vulkan 1.1 device extensions for DMA-BUF import with explicit DRM modifiers.
+/// `VK_KHR_image_format_list` is a spec-mandated dependency of `VK_EXT_image_drm_format_modifier`
+/// on Vulkan 1.1 devices (promoted to core only in Vulkan 1.2).
+pub(crate) fn required_extensions() -> [&'static CStr; 4] {
     [
         c"VK_KHR_external_memory_fd",
         c"VK_EXT_external_memory_dma_buf",
+        c"VK_KHR_image_format_list",
         c"VK_EXT_image_drm_format_modifier",
     ]
+}
+
+/// Decodes little-endian SPIR-V bytes into a 4-byte-aligned `Vec<u32>` so `ShaderModuleCreateInfo`
+/// never casts an unaligned `&[u8]` pointer to `*const u32` (critical on ARM64).
+pub(crate) fn decode_spirv_words(bytes: &[u8]) -> RenderResult<Vec<u32>> {
+    if bytes.len() < 20 || !bytes.len().is_multiple_of(4) {
+        return Err(vk_err(
+            "decode_spirv_words",
+            format!("invalid SPIR-V byte length {}", bytes.len()),
+        ));
+    }
+    let words: Vec<u32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| u32::from_le_bytes(*chunk))
+        .collect();
+    if words[0] != 0x0723_0203 {
+        return Err(vk_err(
+            "decode_spirv_words",
+            format!("invalid SPIR-V magic 0x{:08x}", words[0]),
+        ));
+    }
+    Ok(words)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DmaBufPlaneSpec {
+    pub stride: u32,
+    pub offset: u64,
+    pub fd: i32,
+}
+
+/// Validates CEF DMA-BUF plane metadata and constructs `VkSubresourceLayout` entries for
+/// `VkImageDrmFormatModifierExplicitCreateInfoEXT`. Sets `size = 0` per
+/// `VUID-VkImageDrmFormatModifierExplicitCreateInfoEXT-size-02267`.
+pub(crate) fn build_dmabuf_plane_layouts(
+    planes: &[DmaBufPlaneSpec],
+    width: u32,
+    modifier: u64,
+) -> RenderResult<Vec<vk::SubresourceLayout>> {
+    if planes.is_empty() || planes.len() > 4 {
+        return Err(unsupported(format!("invalid plane_count={}", planes.len())));
+    }
+    if modifier == DRM_FORMAT_MOD_INVALID {
+        return Err(unsupported("DRM_FORMAT_MOD_INVALID modifier"));
+    }
+    let min_primary_stride = width.saturating_mul(4);
+    if planes[0].fd < 0 || planes[0].stride < min_primary_stride {
+        return Err(unsupported(format!(
+            "invalid primary plane fd={} stride={} (need >= {min_primary_stride})",
+            planes[0].fd, planes[0].stride
+        )));
+    }
+    let mut layouts = Vec::with_capacity(planes.len());
+    for (idx, plane) in planes.iter().enumerate() {
+        if plane.fd < 0 {
+            return Err(unsupported(format!(
+                "invalid DMA-BUF plane[{idx}].fd={}",
+                plane.fd
+            )));
+        }
+        layouts.push(vk::SubresourceLayout {
+            offset: plane.offset,
+            size: 0,
+            row_pitch: plane.stride as u64,
+            array_pitch: 0,
+            depth_pitch: 0,
+        });
+    }
+    Ok(layouts)
+}
+
+fn memory_plane_aspect(plane_idx: usize) -> Option<vk::ImageAspectFlags> {
+    match plane_idx {
+        0 => Some(vk::ImageAspectFlags::MEMORY_PLANE_0_EXT),
+        1 => Some(vk::ImageAspectFlags::MEMORY_PLANE_1_EXT),
+        2 => Some(vk::ImageAspectFlags::MEMORY_PLANE_2_EXT),
+        3 => Some(vk::ImageAspectFlags::MEMORY_PLANE_3_EXT),
+        _ => None,
+    }
+}
+
+fn fd_inode_key(fd: i32) -> Option<(libc::dev_t, libc::ino_t)> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } == 0 {
+        Some((st.st_dev, st.st_ino))
+    } else {
+        None
+    }
+}
+
+/// Returns true when multi-plane DMA-BUF planes reference distinct kernel buffer objects and
+/// therefore require `VK_IMAGE_CREATE_DISJOINT_BIT` + per-plane `vkBindImageMemory2`.
+pub(crate) fn dmabuf_planes_are_disjoint(planes: &[DmaBufPlaneSpec]) -> bool {
+    if planes.len() <= 1 {
+        return false;
+    }
+    let first_fd = planes[0].fd;
+    let first_key = fd_inode_key(first_fd);
+    planes[1..].iter().any(|plane| {
+        if plane.fd == first_fd {
+            return false;
+        }
+        match (first_key, fd_inode_key(plane.fd)) {
+            (Some(a), Some(b)) => a != b,
+            _ => true,
+        }
+    })
 }
 
 impl LinuxDmaBufCaptureBackend {
@@ -167,9 +296,10 @@ impl LinuxDmaBufCaptureBackend {
         pixel_format: PixelFormat,
         _fps: u32,
     ) -> RenderResult<Self> {
-        if width == 0 || height == 0 || !width.is_multiple_of(4) || !height.is_multiple_of(2) {
+        let nv12_width_ok = pixel_format != PixelFormat::Nv12 || width.is_multiple_of(4);
+        if width == 0 || height == 0 || !nv12_width_ok || !height.is_multiple_of(2) {
             return Err(unsupported(format!(
-                "NV12 DMA-BUF capture requires width divisible by 4 and even height, got {width}x{height}"
+                "DMA-BUF capture requires even dimensions (and width divisible by 4 for NV12), got {width}x{height} ({pixel_format:?})"
             )));
         }
         let dev_dri = Path::new("/dev/dri");
@@ -292,9 +422,10 @@ impl LinuxDmaBufCaptureBackend {
         };
         let pipeline_layout = unsafe { device.create_pipeline_layout(&pipeline_layout_info, None) }
             .map_err(|e| vk_err("create_pipeline_layout", e))?;
+        let spirv_words = decode_spirv_words(NV12_SHADER_SPV)?;
         let shader_info = vk::ShaderModuleCreateInfo {
-            code_size: NV12_SHADER_SPV.len(),
-            p_code: NV12_SHADER_SPV.as_ptr() as *const u32,
+            code_size: spirv_words.len() * std::mem::size_of::<u32>(),
+            p_code: spirv_words.as_ptr(),
             ..Default::default()
         };
         let shader = unsafe { device.create_shader_module(&shader_info, None) }
@@ -315,9 +446,10 @@ impl LinuxDmaBufCaptureBackend {
         }
         .map_err(|(_, e)| vk_err("create_compute_pipelines", e))?;
         let pipeline = pipelines[0];
+        // Keep `set_layout` alive until `Shared::drop` because `allocate_descriptor_sets` below
+        // references it; destroying it here caused a Vulkan use-after-destroy.
         unsafe {
             device.destroy_shader_module(shader, None);
-            device.destroy_descriptor_set_layout(set_layout, None);
         }
 
         let sampler_info = vk::SamplerCreateInfo {
@@ -401,8 +533,10 @@ impl LinuxDmaBufCaptureBackend {
             instance,
             physical,
             device,
+            queue_family,
             queue,
             command_pool,
+            descriptor_set_layout: set_layout,
             descriptor_pool,
             pipeline_layout,
             pipeline,
@@ -477,11 +611,16 @@ impl LinuxDmaBufCaptureBackend {
                 info.plane_count
             )));
         }
-        let plane = &info.planes[0];
-        if plane.fd < 0 || plane.stride < self.width * 4 || info.modifier == DRM_FORMAT_MOD_INVALID
-        {
-            return Err(unsupported("invalid plane fd/stride/modifier"));
-        }
+        let plane_count = info.plane_count as usize;
+        let planes: Vec<DmaBufPlaneSpec> = info.planes[..plane_count]
+            .iter()
+            .map(|p| DmaBufPlaneSpec {
+                stride: p.stride,
+                offset: p.offset,
+                fd: p.fd,
+            })
+            .collect();
+        let plane_layouts = build_dmabuf_plane_layouts(&planes, self.width, info.modifier)?;
         let active = self.active.take().unwrap_or(ActivePaint {
             tab_id: 0,
             frame: 0,
@@ -514,13 +653,14 @@ impl LinuxDmaBufCaptureBackend {
             cef::ColorType::RGBA_8888 => PixelFormat::Rgba8,
             _ => PixelFormat::Bgra8,
         };
-        let transient = match self.import_and_record(&active, slot_idx, info) {
-            Ok(t) => t,
-            Err(err) => {
-                self.ring.lock().unwrap().release(slot_idx);
-                return Err(err);
-            }
-        };
+        let transient =
+            match self.import_and_record(&active, slot_idx, info, &planes, &plane_layouts) {
+                Ok(t) => t,
+                Err(err) => {
+                    self.ring.lock().unwrap().release(slot_idx);
+                    return Err(err);
+                }
+            };
         let pending = PendingGpuFrame::new(
             active.tab_id,
             active.frame,
@@ -528,9 +668,8 @@ impl LinuxDmaBufCaptureBackend {
             self.width,
             self.height,
         );
-        if self
-            .job_tx
-            .send(ReadbackJob::Process(ReadbackRequest {
+        if let Err(mpsc::SendError(ReadbackJob::Process(req))) =
+            self.job_tx.send(ReadbackJob::Process(ReadbackRequest {
                 staging_slot: slot_idx,
                 pending,
                 expected_token: active.expected_token,
@@ -541,8 +680,8 @@ impl LinuxDmaBufCaptureBackend {
                 on_ready: active.on_ready,
                 on_stale: active.on_stale,
             }))
-            .is_err()
         {
+            unsafe { destroy_transient_image(&self.shared.device, req.transient) };
             self.ring.lock().unwrap().release(slot_idx);
             return Err(StructuredError::new(
                 ErrorCode::InternalError,
@@ -559,6 +698,8 @@ impl LinuxDmaBufCaptureBackend {
         active: &ActivePaint,
         slot_idx: usize,
         info: &cef::AcceleratedPaintInfo,
+        planes: &[DmaBufPlaneSpec],
+        plane_layouts: &[vk::SubresourceLayout],
     ) -> RenderResult<TransientImage> {
         let shared = &self.shared;
         let format = match info.format {
@@ -570,16 +711,16 @@ impl LinuxDmaBufCaptureBackend {
             height: self.height + 2,
             depth: 1,
         };
-        let plane_layout = vk::SubresourceLayout {
-            offset: info.planes[0].offset,
-            row_pitch: info.planes[0].stride as u64,
-            size: info.planes[0].size,
-            ..Default::default()
+        let disjoint = dmabuf_planes_are_disjoint(planes);
+        let create_flags = if disjoint {
+            vk::ImageCreateFlags::DISJOINT
+        } else {
+            vk::ImageCreateFlags::empty()
         };
         let mut drm_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT {
             drm_format_modifier: info.modifier,
-            drm_format_modifier_plane_count: 1,
-            p_plane_layouts: &plane_layout,
+            drm_format_modifier_plane_count: plane_layouts.len() as u32,
+            p_plane_layouts: plane_layouts.as_ptr(),
             ..Default::default()
         };
         let mut ext_info = vk::ExternalMemoryImageCreateInfo {
@@ -589,6 +730,7 @@ impl LinuxDmaBufCaptureBackend {
         ext_info.p_next = &mut drm_info as *mut _ as *mut std::ffi::c_void;
         let image_info = vk::ImageCreateInfo {
             p_next: &ext_info as *const _ as *const std::ffi::c_void,
+            flags: create_flags,
             image_type: vk::ImageType::TYPE_2D,
             format,
             extent,
@@ -603,22 +745,103 @@ impl LinuxDmaBufCaptureBackend {
         };
         let image = unsafe { shared.device.create_image(&image_info, None) }
             .map_err(|e| vk_err("create_image(dmabuf)", e))?;
-        let reqs = unsafe { shared.device.get_image_memory_requirements(image) };
-        let memory_type = find_memory_type(
-            &shared.instance,
-            shared.physical,
-            reqs.memory_type_bits,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-        )
-        .ok_or_else(|| unsupported("no DEVICE_LOCAL memory type for imported DMA-BUF image"))?;
-        let memory = allocate_imported_memory(shared, image, reqs, memory_type, info.planes[0].fd)?;
-        unsafe { shared.device.bind_image_memory(image, memory, 0) }.map_err(|e| {
-            unsafe {
-                shared.device.destroy_image(image, None);
-                shared.device.free_memory(memory, None);
+        let mut memories: Vec<vk::DeviceMemory> =
+            Vec::with_capacity(if disjoint { planes.len() } else { 1 });
+        let bind_res: RenderResult<()> = if !disjoint {
+            let reqs = unsafe { shared.device.get_image_memory_requirements(image) };
+            let memory_type = find_memory_type(
+                &shared.instance,
+                shared.physical,
+                reqs.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .ok_or_else(|| unsupported("no DEVICE_LOCAL memory type for imported DMA-BUF image"));
+            match memory_type.and_then(|mt| {
+                allocate_imported_memory(shared, image, reqs, mt, planes[0].fd, true)
+            }) {
+                Ok(memory) => {
+                    memories.push(memory);
+                    unsafe { shared.device.bind_image_memory(image, memory, 0) }
+                        .map_err(|e| vk_err("bind_image_memory", e))
+                }
+                Err(err) => Err(err),
             }
-            vk_err("bind_image_memory", e)
-        })?;
+        } else {
+            (|| -> RenderResult<()> {
+                let mut plane_binds: Vec<vk::BindImagePlaneMemoryInfo> =
+                    Vec::with_capacity(planes.len());
+                for (idx, plane) in planes.iter().enumerate() {
+                    let aspect = memory_plane_aspect(idx).ok_or_else(|| {
+                        unsupported(format!("unsupported DMA-BUF plane index {idx}"))
+                    })?;
+                    let mut plane_req_info = vk::ImagePlaneMemoryRequirementsInfo {
+                        plane_aspect: aspect,
+                        ..Default::default()
+                    };
+                    let req_info = vk::ImageMemoryRequirementsInfo2 {
+                        p_next: &mut plane_req_info as *mut _ as *mut std::ffi::c_void,
+                        image,
+                        ..Default::default()
+                    };
+                    let mut reqs2 = vk::MemoryRequirements2::default();
+                    unsafe {
+                        shared
+                            .device
+                            .get_image_memory_requirements2(&req_info, &mut reqs2);
+                    }
+                    let reqs = reqs2.memory_requirements;
+                    let memory_type = find_memory_type(
+                        &shared.instance,
+                        shared.physical,
+                        reqs.memory_type_bits,
+                        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                    )
+                    .ok_or_else(|| {
+                        unsupported(format!(
+                            "no DEVICE_LOCAL memory type for disjoint DMA-BUF plane {idx}"
+                        ))
+                    })?;
+                    let memory = allocate_imported_memory(
+                        shared,
+                        image,
+                        reqs,
+                        memory_type,
+                        plane.fd,
+                        false,
+                    )?;
+                    memories.push(memory);
+                    plane_binds.push(vk::BindImagePlaneMemoryInfo {
+                        plane_aspect: aspect,
+                        ..Default::default()
+                    });
+                }
+                let mut bind_infos: Vec<vk::BindImageMemoryInfo> = Vec::with_capacity(planes.len());
+                for (memory, plane_bind) in memories.iter().zip(plane_binds.iter_mut()) {
+                    bind_infos.push(vk::BindImageMemoryInfo {
+                        p_next: plane_bind as *mut _ as *mut std::ffi::c_void,
+                        image,
+                        memory: *memory,
+                        memory_offset: 0,
+                        ..Default::default()
+                    });
+                }
+                unsafe { shared.device.bind_image_memory2(&bind_infos) }
+                    .map_err(|e| vk_err("bind_image_memory2(disjoint)", e))
+            })()
+        };
+        if let Err(err) = bind_res {
+            unsafe {
+                destroy_transient_image(
+                    &shared.device,
+                    TransientImage {
+                        view: vk::ImageView::null(),
+                        image,
+                        memories,
+                    },
+                );
+            }
+            return Err(err);
+        }
         let view_info = vk::ImageViewCreateInfo {
             image,
             view_type: vk::ImageViewType::TYPE_2D,
@@ -632,139 +855,77 @@ impl LinuxDmaBufCaptureBackend {
             },
             ..Default::default()
         };
-        let view = unsafe { shared.device.create_image_view(&view_info, None) }
-            .map_err(|e| vk_err("create_image_view", e))?;
+        let view = match unsafe { shared.device.create_image_view(&view_info, None) } {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe {
+                    destroy_transient_image(
+                        &shared.device,
+                        TransientImage {
+                            view: vk::ImageView::null(),
+                            image,
+                            memories,
+                        },
+                    );
+                }
+                return Err(vk_err("create_image_view", e));
+            }
+        };
 
-        // Command buffer recording: barrier, sentinel copy, payload copy/compute.
-        let slot = &shared.slots[slot_idx];
-        unsafe {
-            shared
-                .device
-                .reset_command_buffer(slot.cmd, vk::CommandBufferResetFlags::empty())
-        }
-        .map_err(|e| vk_err("reset_command_buffer", e))?;
-        let cmd = slot.cmd;
-        unsafe {
-            shared
-                .device
-                .begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
-        }
-        .map_err(|e| vk_err("begin_command_buffer", e))?;
-        let barrier = vk::ImageMemoryBarrier {
-            src_access_mask: vk::AccessFlags::empty(),
-            dst_access_mask: vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
-            old_layout: vk::ImageLayout::UNDEFINED,
-            new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-            dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+        let transient = TransientImage {
+            view,
             image,
-            subresource_range: vk::ImageSubresourceRange {
+            memories,
+        };
+        let record_and_submit = (|| -> RenderResult<()> {
+            // Command buffer recording: acquire DMA-BUF from external queue into TRANSFER_SRC_OPTIMAL,
+            // copy sentinel (and BGRA payload when transparent), then transition to
+            // SHADER_READ_ONLY_OPTIMAL before NV12 compute dispatch.
+            let slot = &shared.slots[slot_idx];
+            unsafe {
+                shared
+                    .device
+                    .reset_command_buffer(slot.cmd, vk::CommandBufferResetFlags::empty())
+            }
+            .map_err(|e| vk_err("reset_command_buffer", e))?;
+            let cmd = slot.cmd;
+            unsafe {
+                shared
+                    .device
+                    .begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
+            }
+            .map_err(|e| vk_err("begin_command_buffer", e))?;
+            let subresource_range = vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 base_mip_level: 0,
                 level_count: 1,
                 base_array_layer: 0,
                 layer_count: 1,
-            },
-            ..Default::default()
-        };
-        unsafe {
-            shared.device.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[barrier],
-            );
-            let sentinel_region = [vk::BufferImageCopy {
-                buffer_offset: 0,
-                buffer_row_length: 0,
-                buffer_image_height: 0,
-                image_subresource: vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-                image_offset: vk::Offset3D {
-                    x: 1,
-                    y: self.height as i32,
-                    z: 0,
-                },
-                image_extent: vk::Extent3D {
-                    width: 1,
-                    height: 1,
-                    depth: 1,
-                },
-            }];
-            shared.device.cmd_copy_image_to_buffer(
-                cmd,
+            };
+            // Acquire external DMA-BUF content without discarding compressed metadata (e.g. DCC/CCS)
+            // and place the image into TRANSFER_SRC_OPTIMAL for vkCmdCopyImageToBuffer.
+            let acquire_barrier = vk::ImageMemoryBarrier {
+                src_access_mask: vk::AccessFlags::empty(),
+                dst_access_mask: vk::AccessFlags::TRANSFER_READ,
+                old_layout: vk::ImageLayout::GENERAL,
+                new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                src_queue_family_index: vk::QUEUE_FAMILY_EXTERNAL,
+                dst_queue_family_index: shared.queue_family,
                 image,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                slot.sentinel.buffer,
-                &sentinel_region,
-            );
-            if self.pixel_format == PixelFormat::Nv12 {
-                let image_info = vk::DescriptorImageInfo {
-                    sampler: shared.sampler,
-                    image_view: view,
-                    image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                };
-                let buffer_info = vk::DescriptorBufferInfo {
-                    buffer: slot.payload.buffer,
-                    offset: 0,
-                    range: vk::WHOLE_SIZE,
-                };
-                let writes = [
-                    vk::WriteDescriptorSet {
-                        dst_set: slot.descriptor,
-                        dst_binding: 0,
-                        descriptor_type: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                        descriptor_count: 1,
-                        p_image_info: &image_info,
-                        ..Default::default()
-                    },
-                    vk::WriteDescriptorSet {
-                        dst_set: slot.descriptor,
-                        dst_binding: 1,
-                        descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
-                        descriptor_count: 1,
-                        p_buffer_info: &buffer_info,
-                        ..Default::default()
-                    },
-                ];
-                shared.device.update_descriptor_sets(&writes, &[]);
-                shared.device.cmd_bind_pipeline(
+                subresource_range,
+                ..Default::default()
+            };
+            unsafe {
+                shared.device.cmd_pipeline_barrier(
                     cmd,
-                    vk::PipelineBindPoint::COMPUTE,
-                    shared.pipeline,
-                );
-                shared.device.cmd_bind_descriptor_sets(
-                    cmd,
-                    vk::PipelineBindPoint::COMPUTE,
-                    shared.pipeline_layout,
-                    0,
-                    &[slot.descriptor],
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
                     &[],
+                    &[],
+                    &[acquire_barrier],
                 );
-                let pc = [self.width, self.height];
-                let pc_bytes = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 8);
-                shared.device.cmd_push_constants(
-                    cmd,
-                    shared.pipeline_layout,
-                    vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    pc_bytes,
-                );
-                shared.device.cmd_dispatch(
-                    cmd,
-                    self.width.div_ceil(32),
-                    self.height.div_ceil(16),
-                    1,
-                );
-            } else {
-                let region = [vk::BufferImageCopy {
+                let sentinel_region = [vk::BufferImageCopy {
                     buffer_offset: 0,
                     buffer_row_length: 0,
                     buffer_image_height: 0,
@@ -774,45 +935,169 @@ impl LinuxDmaBufCaptureBackend {
                         base_array_layer: 0,
                         layer_count: 1,
                     },
-                    image_offset: vk::Offset3D::default(),
+                    image_offset: vk::Offset3D {
+                        x: 1,
+                        y: self.height as i32,
+                        z: 0,
+                    },
                     image_extent: vk::Extent3D {
-                        width: self.width,
-                        height: self.height,
+                        width: 1,
+                        height: 1,
                         depth: 1,
                     },
                 }];
                 shared.device.cmd_copy_image_to_buffer(
                     cmd,
                     image,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    slot.payload.buffer,
-                    &region,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    slot.sentinel.buffer,
+                    &sentinel_region,
                 );
+                if self.pixel_format == PixelFormat::Nv12 {
+                    let to_shader_barrier = vk::ImageMemoryBarrier {
+                        src_access_mask: vk::AccessFlags::TRANSFER_READ,
+                        dst_access_mask: vk::AccessFlags::SHADER_READ,
+                        old_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                        dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                        image,
+                        subresource_range,
+                        ..Default::default()
+                    };
+                    shared.device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[to_shader_barrier],
+                    );
+                    let image_info = vk::DescriptorImageInfo {
+                        sampler: shared.sampler,
+                        image_view: view,
+                        image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    };
+                    let buffer_info = vk::DescriptorBufferInfo {
+                        buffer: slot.payload.buffer,
+                        offset: 0,
+                        range: vk::WHOLE_SIZE,
+                    };
+                    let writes = [
+                        vk::WriteDescriptorSet {
+                            dst_set: slot.descriptor,
+                            dst_binding: 0,
+                            descriptor_type: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                            descriptor_count: 1,
+                            p_image_info: &image_info,
+                            ..Default::default()
+                        },
+                        vk::WriteDescriptorSet {
+                            dst_set: slot.descriptor,
+                            dst_binding: 1,
+                            descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+                            descriptor_count: 1,
+                            p_buffer_info: &buffer_info,
+                            ..Default::default()
+                        },
+                    ];
+                    shared.device.update_descriptor_sets(&writes, &[]);
+                    shared.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        shared.pipeline,
+                    );
+                    shared.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        shared.pipeline_layout,
+                        0,
+                        &[slot.descriptor],
+                        &[],
+                    );
+                    let pc = [self.width, self.height];
+                    let pc_bytes = std::slice::from_raw_parts(pc.as_ptr() as *const u8, 8);
+                    shared.device.cmd_push_constants(
+                        cmd,
+                        shared.pipeline_layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        pc_bytes,
+                    );
+                    shared.device.cmd_dispatch(
+                        cmd,
+                        self.width.div_ceil(32),
+                        self.height.div_ceil(16),
+                        1,
+                    );
+                } else {
+                    let region = [vk::BufferImageCopy {
+                        buffer_offset: 0,
+                        buffer_row_length: 0,
+                        buffer_image_height: 0,
+                        image_subresource: vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        },
+                        image_offset: vk::Offset3D::default(),
+                        image_extent: vk::Extent3D {
+                            width: self.width,
+                            height: self.height,
+                            depth: 1,
+                        },
+                    }];
+                    shared.device.cmd_copy_image_to_buffer(
+                        cmd,
+                        image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        slot.payload.buffer,
+                        &region,
+                    );
+                }
+                let host_barrier = vk::MemoryBarrier {
+                    src_access_mask: vk::AccessFlags::TRANSFER_WRITE
+                        | vk::AccessFlags::SHADER_WRITE,
+                    dst_access_mask: vk::AccessFlags::HOST_READ,
+                    ..Default::default()
+                };
+                shared.device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[host_barrier],
+                    &[],
+                    &[],
+                );
+                shared
+                    .device
+                    .end_command_buffer(cmd)
+                    .map_err(|e| vk_err("end_command_buffer", e))?;
+                let submit = vk::SubmitInfo {
+                    command_buffer_count: 1,
+                    p_command_buffers: &cmd,
+                    ..Default::default()
+                };
+                shared
+                    .device
+                    .reset_fences(&[slot.fence])
+                    .map_err(|e| vk_err("reset_fences", e))?;
+                shared
+                    .device
+                    .queue_submit(shared.queue, &[submit], slot.fence)
+                    .map_err(|e| vk_err("queue_submit", e))?;
             }
-            shared
-                .device
-                .end_command_buffer(cmd)
-                .map_err(|e| vk_err("end_command_buffer", e))?;
-            let submit = vk::SubmitInfo {
-                command_buffer_count: 1,
-                p_command_buffers: &cmd,
-                ..Default::default()
-            };
-            shared
-                .device
-                .reset_fences(&[slot.fence])
-                .map_err(|e| vk_err("reset_fences", e))?;
-            shared
-                .device
-                .queue_submit(shared.queue, &[submit], slot.fence)
-                .map_err(|e| vk_err("queue_submit", e))?;
-        }
+            Ok(())
+        })();
         let _ = active;
-        Ok(TransientImage {
-            view,
-            image,
-            memory,
-        })
+        if let Err(err) = record_and_submit {
+            unsafe { destroy_transient_image(&shared.device, transient) };
+            return Err(err);
+        }
+        Ok(transient)
     }
 
     pub fn release_slot(&mut self, slot: usize) {
@@ -907,6 +1192,7 @@ fn allocate_imported_memory(
     reqs: vk::MemoryRequirements,
     memory_type: u32,
     plane_fd: i32,
+    use_dedicated: bool,
 ) -> RenderResult<vk::DeviceMemory> {
     let mut dedicated = vk::MemoryDedicatedAllocateInfo {
         image,
@@ -917,7 +1203,9 @@ fn allocate_imported_memory(
         fd: -1,
         ..Default::default()
     };
-    import.p_next = &mut dedicated as *mut _ as *mut std::ffi::c_void;
+    if use_dedicated {
+        import.p_next = &mut dedicated as *mut _ as *mut std::ffi::c_void;
+    }
     let mut out_memory: Option<vk::DeviceMemory> = None;
     let mut err_msg = None;
     let dup = import_fd_with_cleanup(plane_fd, |dup_fd| {
@@ -1033,9 +1321,7 @@ fn process_readback(
         false
     };
     unsafe {
-        device.destroy_image_view(req.transient.view, None);
-        device.destroy_image(req.transient.image, None);
-        device.free_memory(req.transient.memory, None);
+        destroy_transient_image(device, req.transient);
     }
     if ok {
         if let Some(cb) = &req.on_ready {
@@ -1097,6 +1383,8 @@ impl Drop for Shared {
             self.device.destroy_pipeline(self.pipeline, None);
             self.device
                 .destroy_pipeline_layout(self.pipeline_layout, None);
+            self.device
+                .destroy_descriptor_set_layout(self.descriptor_set_layout, None);
             self.device.destroy_sampler(self.sampler, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
@@ -1182,5 +1470,149 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn required_extensions_include_vulkan11_image_format_list_dependency() {
+        let exts = required_extensions();
+        assert!(exts.contains(&c"VK_KHR_external_memory_fd"));
+        assert!(exts.contains(&c"VK_EXT_external_memory_dma_buf"));
+        assert!(exts.contains(&c"VK_KHR_image_format_list"));
+        assert!(exts.contains(&c"VK_EXT_image_drm_format_modifier"));
+    }
+
+    #[test]
+    fn decode_spirv_words_produces_aligned_u32_words_and_rejects_corrupt_input() {
+        let words = decode_spirv_words(NV12_SHADER_SPV).expect("valid embedded SPIR-V");
+        assert_eq!(words.len() * 4, NV12_SHADER_SPV.len());
+        assert_eq!(words[0], 0x0723_0203);
+        assert_eq!((words.as_ptr() as usize) % std::mem::align_of::<u32>(), 0);
+
+        assert!(decode_spirv_words(&[0u8; 16]).is_err());
+        assert!(decode_spirv_words(&[0u8; 21]).is_err());
+        assert!(decode_spirv_words(&[0u8; 24]).is_err());
+    }
+
+    #[test]
+    fn build_dmabuf_plane_layouts_supports_multi_plane_modifiers_with_zero_size() {
+        let single = [DmaBufPlaneSpec {
+            stride: 5120,
+            offset: 0,
+            fd: 10,
+        }];
+        let layouts = build_dmabuf_plane_layouts(&single, 1280, 0).unwrap();
+        assert_eq!(layouts.len(), 1);
+        assert_eq!(layouts[0].offset, 0);
+        assert_eq!(layouts[0].row_pitch, 5120);
+        assert_eq!(layouts[0].size, 0, "VUID-02267 requires size == 0");
+
+        // Multi-plane compressed modifier (e.g. AMD DCC / Intel CCS: primary + metadata planes).
+        let multi = [
+            DmaBufPlaneSpec {
+                stride: 7680,
+                offset: 0,
+                fd: 11,
+            },
+            DmaBufPlaneSpec {
+                stride: 256,
+                offset: 8_294_400,
+                fd: 11,
+            },
+            DmaBufPlaneSpec {
+                stride: 64,
+                offset: 8_359_936,
+                fd: 12,
+            },
+        ];
+        let layouts = build_dmabuf_plane_layouts(&multi, 1920, 0x0200_0000_0000_0001).unwrap();
+        assert_eq!(layouts.len(), 3);
+        for (layout, spec) in layouts.iter().zip(&multi) {
+            assert_eq!(layout.offset, spec.offset);
+            assert_eq!(layout.row_pitch, spec.stride as u64);
+            assert_eq!(layout.size, 0);
+            assert_eq!(layout.array_pitch, 0);
+            assert_eq!(layout.depth_pitch, 0);
+        }
+
+        // Validation errors.
+        assert!(build_dmabuf_plane_layouts(&[], 1280, 0).is_err());
+        assert!(build_dmabuf_plane_layouts(&single, 1280, DRM_FORMAT_MOD_INVALID).is_err());
+        assert!(build_dmabuf_plane_layouts(
+            &[DmaBufPlaneSpec {
+                stride: 100,
+                offset: 0,
+                fd: 10,
+            }],
+            1280,
+            0
+        )
+        .is_err());
+        assert!(build_dmabuf_plane_layouts(
+            &[
+                single[0],
+                DmaBufPlaneSpec {
+                    stride: 64,
+                    offset: 4096,
+                    fd: -1,
+                }
+            ],
+            1280,
+            0
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn dmabuf_planes_are_disjoint_distinguishes_shared_vs_distinct_fds() {
+        use std::os::fd::AsRawFd;
+        let _fd_guard = crate::platform::FD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let f1 = std::fs::File::open("/dev/null").unwrap();
+        let dup_fd = unsafe { libc::dup(f1.as_raw_fd()) };
+        assert!(dup_fd >= 0);
+        let shared_same_fd = [
+            DmaBufPlaneSpec {
+                stride: 256,
+                offset: 0,
+                fd: f1.as_raw_fd(),
+            },
+            DmaBufPlaneSpec {
+                stride: 64,
+                offset: 4096,
+                fd: f1.as_raw_fd(),
+            },
+        ];
+        assert!(!dmabuf_planes_are_disjoint(&shared_same_fd));
+
+        let shared_dup_fd = [
+            DmaBufPlaneSpec {
+                stride: 256,
+                offset: 0,
+                fd: f1.as_raw_fd(),
+            },
+            DmaBufPlaneSpec {
+                stride: 64,
+                offset: 4096,
+                fd: dup_fd,
+            },
+        ];
+        assert!(!dmabuf_planes_are_disjoint(&shared_dup_fd));
+        unsafe { libc::close(dup_fd) };
+
+        let f2 = std::fs::File::open("/dev/zero").unwrap();
+        let distinct = [
+            DmaBufPlaneSpec {
+                stride: 256,
+                offset: 0,
+                fd: f1.as_raw_fd(),
+            },
+            DmaBufPlaneSpec {
+                stride: 64,
+                offset: 0,
+                fd: f2.as_raw_fd(),
+            },
+        ];
+        assert!(dmabuf_planes_are_disjoint(&distinct));
     }
 }

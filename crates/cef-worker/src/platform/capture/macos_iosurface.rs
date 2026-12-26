@@ -107,9 +107,10 @@ impl MacOsIoSurfaceCaptureBackend {
         pixel_format: PixelFormat,
         _fps: u32,
     ) -> RenderResult<Self> {
-        if width == 0 || height == 0 || !width.is_multiple_of(4) || !height.is_multiple_of(2) {
+        let nv12_width_ok = pixel_format != PixelFormat::Nv12 || width.is_multiple_of(4);
+        if width == 0 || height == 0 || !nv12_width_ok || !height.is_multiple_of(2) {
             return Err(unsupported(format!(
-                "Metal NV12 capture requires width divisible by 4 and even height, got {width}x{height}"
+                "Metal capture requires even dimensions (and width divisible by 4 for NV12), got {width}x{height} ({pixel_format:?})"
             )));
         }
         let device = MTLCreateSystemDefaultDevice().ok_or_else(|| {
