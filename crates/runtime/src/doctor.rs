@@ -339,6 +339,18 @@ mod tests {
         );
         assert_eq!(igpu_recommended, "gpu-vulkan");
 
+        // Headless NVIDIA container without /dev/dri render nodes: recommend EGL.
+        let (headless_nv_backends, headless_nv_recommended) =
+            platform::cef_env::classify_gpu_devices(&[
+                "/dev/nvidia0".to_string(),
+                "/dev/nvidiactl".to_string(),
+            ]);
+        assert_eq!(
+            headless_nv_backends,
+            vec!["cpu-swiftshader", "gpu-vulkan", "gpu-egl"]
+        );
+        assert_eq!(headless_nv_recommended, "gpu-egl");
+
         // No GPU: CPU SwiftShader only.
         let (cpu_backends, cpu_recommended) = platform::cef_env::classify_gpu_devices(&[]);
         assert_eq!(cpu_backends, vec!["cpu-swiftshader"]);

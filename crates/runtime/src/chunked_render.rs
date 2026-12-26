@@ -21,15 +21,15 @@ use crate::worker_ipc::{
     WorkerSpawnSpec, MAX_IPC_LINE_BYTES,
 };
 use cef_rs_core::{
-    CaptureConfig, EncoderPreset, EncodingConfig, ErrorCode, PixelFormat, ProgressEvent,
-    ProgressEventKind, RenderJob, RenderResult, StructuredError, WorkerCommand, WorkerMessage,
-    WORKER_PROTOCOL_VERSION,
+    CaptureConfig, CaptureMode, EncoderPreset, EncodingConfig, ErrorCode, PixelFormat,
+    ProgressEvent, ProgressEventKind, RenderBackend, RenderJob, RenderResult, StructuredError,
+    WorkerCommand, WorkerMessage, WORKER_PROTOCOL_VERSION,
 };
 use cef_rs_encoder::{
-    mux_h264_gop_buffers_to_mp4, mux_h264_worker_streams_to_mp4, FastH264Encoder, FfmpegPipe,
-    FfmpegPipeConfig, FfmpegSpawnOptions,
+    detected_hw_encoder, mux_h264_gop_buffers_to_mp4, mux_h264_worker_streams_to_mp4,
+    FastH264Encoder, FfmpegPipe, FfmpegPipeConfig, FfmpegSpawnOptions,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::path::PathBuf;
@@ -58,11 +58,54 @@ pub fn plan_chunks(total_frames: u32, fps: u32, workers: usize) -> (Vec<ChunkSpe
     plan_chunks_with_tapering(total_frames, fps, workers, false)
 }
 
+/// Returns true when at least one Linux DRM render node (`/dev/dri/renderD128..135`) exists.
+/// On headless cloud/container NVIDIA hosts without `/dev/dri`, Linux DMA-BUF capture is
+/// deterministically unavailable and `CaptureMode::Auto` resolves directly to `CaptureMode::Cpu`
+/// (GPU-accelerated rendering + `CpuOnPaint` YUV420p readback + NVENC) without wasting a restart.
+#[cfg(target_os = "linux")]
+pub fn linux_dri_render_nodes_present() -> bool {
+    (128..136).any(|n| Path::new(&format!("/dev/dri/renderD{n}")).exists())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn linux_dri_render_nodes_present() -> bool {
+    true
+}
+
+/// Resolves `CaptureMode::Auto` upfront when accelerated shared-texture capture is statically
+/// unavailable on the current host (for example, Linux containers without `/dev/dri`), avoiding a
+/// redundant worker probe/restart cycle.
+pub fn resolve_effective_capture(
+    backend: RenderBackend,
+    mut capture: CaptureConfig,
+) -> CaptureConfig {
+    #[cfg(target_os = "linux")]
+    if backend.is_gpu()
+        && capture.capture_mode == CaptureMode::Auto
+        && !linux_dri_render_nodes_present()
+    {
+        capture.capture_mode = CaptureMode::Cpu;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = backend;
+    capture
+}
+
 pub fn plan_chunks_with_tapering(
     total_frames: u32,
     fps: u32,
     workers: usize,
     allow_variable_chunks: bool,
+) -> (Vec<ChunkSpec>, u32) {
+    plan_chunks_for_backend(total_frames, fps, workers, allow_variable_chunks, false)
+}
+
+pub fn plan_chunks_for_backend(
+    total_frames: u32,
+    fps: u32,
+    workers: usize,
+    allow_variable_chunks: bool,
+    is_gpu: bool,
 ) -> (Vec<ChunkSpec>, u32) {
     if total_frames == 0 {
         return (Vec::new(), 1);
@@ -74,7 +117,11 @@ pub fn plan_chunks_with_tapering(
         .filter(|&n| n >= 1);
 
     if !allow_variable_chunks || configured_override.is_some() {
-        let default_chunk = (fps / 2).clamp(15, 30);
+        let default_chunk = if is_gpu {
+            fps.clamp(30, 60)
+        } else {
+            (fps / 2).clamp(15, 30)
+        };
         let configured = configured_override.unwrap_or(default_chunk);
         // For short jobs where total_frames < workers * configured, shrink chunks so all workers help.
         let chunk_frames = if total_frames < workers.saturating_mul(configured) {
@@ -151,27 +198,69 @@ pub fn plan_chunks_with_tapering(
     (chunks, max_gop)
 }
 
-/// Chooses `(process_count, tabs_per_process)` for `requested_workers` logical workers.
-///
-/// Defaults to 1 tab per Chromium process so each worker owns a dedicated `VizCompositorThread`
-/// without sibling tabs serializing on software compositing (overridable via `CEF_RS_TABS_PER_PROC`).
+/// Chooses `(process_count, tabs_per_process)` for `requested_workers` logical workers on CPU.
 pub fn plan_worker_topology(requested_workers: usize, chunk_count: usize) -> (usize, usize) {
-    let target_tabs = requested_workers.max(1).min(chunk_count.max(1)).min(64);
+    plan_worker_topology_for_backend(
+        RenderBackend::CpuSwiftShader,
+        requested_workers,
+        chunk_count,
+    )
+}
+
+/// Chooses `(process_count, tabs_per_process)` for the given backend.
+///
+/// - CPU backends default to 1 tab per Chromium process so each worker owns a dedicated
+///   `VizCompositorThread` without sibling tabs serializing on software compositing.
+/// - GPU backends pack up to 4 tabs per Chromium GPU process and cap default process count at 4
+///   so each process owns a single hardware encoder session (safe for consumer NVENC session
+///   limits and VRAM) while scaling across multiple Chromium GPU/UI threads.
+pub fn plan_worker_topology_for_backend(
+    backend: RenderBackend,
+    requested_workers: usize,
+    chunk_count: usize,
+) -> (usize, usize) {
+    let target_tabs = requested_workers.clamp(1, 64);
     let configured_tabs = std::env::var("CEF_RS_TABS_PER_PROC")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&n| (1..=4).contains(&n));
-    let tabs_per_proc = configured_tabs.unwrap_or(1);
-    let process_count = target_tabs.div_ceil(tabs_per_proc).max(1);
-    let effective_tabs = tabs_per_proc.min(target_tabs);
-    (process_count, effective_tabs)
+        .filter(|&n| (1..=8).contains(&n));
+    if backend.is_gpu() {
+        let max_tabs_per_proc = configured_tabs.unwrap_or(4).min(target_tabs);
+        let max_procs = if configured_tabs.is_some() { 16 } else { 4 };
+        let process_count = target_tabs
+            .div_ceil(max_tabs_per_proc)
+            .clamp(1, max_procs)
+            .min(chunk_count.max(1));
+        let effective_tabs = target_tabs
+            .div_ceil(process_count)
+            .clamp(1, max_tabs_per_proc);
+        (process_count, effective_tabs)
+    } else {
+        let target_tabs = target_tabs.min(chunk_count.max(1));
+        let tabs_per_proc = configured_tabs.unwrap_or(1);
+        let process_count = target_tabs.div_ceil(tabs_per_proc).max(1);
+        let effective_tabs = tabs_per_proc.min(target_tabs);
+        (process_count, effective_tabs)
+    }
 }
 
 /// Returns true when the in-process AVX2 `FastH264Encoder` should be used instead of spawning
-/// per-worker `ffmpeg` subprocesses (`--preset ultrafast` on opaque `Yuv420p`, overridable via
-/// `CEF_RS_FAST_H264=on|off`).
+/// per-worker `ffmpeg` subprocesses (`--preset ultrafast` on opaque `Yuv420p` CPU jobs,
+/// overridable via `CEF_RS_FAST_H264=on|off`). GPU jobs with an active hardware encoder (such as
+/// NVENC) keep hardware encoding.
 pub fn should_use_fast_h264_encoder(encoding: &EncodingConfig, pix_fmt: PixelFormat) -> bool {
+    should_use_fast_h264_for_backend(encoding, pix_fmt, RenderBackend::CpuSwiftShader)
+}
+
+pub fn should_use_fast_h264_for_backend(
+    encoding: &EncodingConfig,
+    pix_fmt: PixelFormat,
+    backend: RenderBackend,
+) -> bool {
     if pix_fmt != PixelFormat::Yuv420p {
+        return false;
+    }
+    if backend.is_gpu() && detected_hw_encoder().is_some() {
         return false;
     }
     match std::env::var("CEF_RS_FAST_H264")
@@ -196,14 +285,26 @@ pub fn should_use_chunked_render(job: &RenderJob, capture: &CaptureConfig) -> bo
     }) {
         return false;
     }
-    if job.backend.is_gpu() || capture.transparent || job.workers <= 1 || job.total_frames < 4 {
+    if capture.transparent || job.workers <= 1 || job.total_frames < 4 {
         return false;
     }
-    // Chunked H.264 concat targets standard MP4 output.
-    job.output_path
+    let is_mp4 = job
+        .output_path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+        .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+    if !is_mp4 {
+        return false;
+    }
+    if job.backend.is_gpu() {
+        // Multi-process GPU chunked rendering activates when we have enough workers for >=2 GPU
+        // processes (workers >= 5, e.g. 2p x 3t .. 4p x 4t) and capture resolves to CpuOnPaint
+        // (avoiding interference with zero-copy shared-texture FirstFrameGuard probes).
+        return capture.capture_mode == CaptureMode::Cpu
+            && job.workers >= 5
+            && job.total_frames >= 60;
+    }
+    true
 }
 
 /// Builds extra environment variables for Linux CPU workers so Mesa `llvmpipe` (when available)
@@ -357,13 +458,13 @@ impl TabEncoderHandle {
                 output_path: &self.stream_path,
                 audio_path: None,
                 duration_sec: None,
-                prefer_nvenc: false,
+                prefer_nvenc: job.backend.is_gpu(),
             },
             &FfmpegSpawnOptions {
                 pixel_format: pix_fmt,
                 transparent: false,
                 alpha_codec: cef_rs_core::AlphaCodec::Auto,
-                encoder_threads: Some(1),
+                encoder_threads: if job.backend.is_gpu() { None } else { Some(1) },
                 raw_h264_output: true,
                 fixed_gop_frames: Some(gop_frames),
             },
@@ -610,9 +711,12 @@ impl SharedRunState {
     }
 }
 
-struct ActiveTabChunk {
+struct ProcessChunk {
     spec: ChunkSpec,
-    next_local_idx: u32,
+    next_dispatch: u32,
+    next_encode: u32,
+    started_encoding: bool,
+    ready_slots: BTreeMap<u32, usize>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -632,7 +736,8 @@ fn run_chunk_worker_loop(
     shared: Arc<SharedRunState>,
     result_tx: mpsc::Sender<RenderResult<Vec<CompletedTabStream>>>,
 ) {
-    let slot_count = tabs * SLOTS_PER_TAB;
+    // Allocate enough SHM slots for all parallel tabs + in-process reorder + lookahead pipelining.
+    let slot_count = tabs * SLOTS_PER_TAB + if tabs > 1 { tabs } else { 0 };
     let mut shm_pool =
         match ShmPool::new_for_pixel_format(slot_count, job.width, job.height, pix_fmt) {
             Ok(pool) => pool,
@@ -689,24 +794,25 @@ fn run_chunk_worker_loop(
     let reader_handle = spawn_worker_reader(progress_reader, read_tx);
 
     let (enc_evt_tx, enc_evt_rx) = mpsc::channel::<PersistentEncEvt>();
-    let mut tab_encoders: Vec<TabEncoderHandle> = (0..tabs)
-        .map(|tab_id| {
-            TabEncoderHandle::new(
-                shared
-                    .chunk_dir
-                    .join(format!("worker_{worker_idx:02}_tab_{tab_id:02}.h264")),
-                use_fast_h264,
-            )
-        })
-        .collect();
+    // One persistent encoder per worker process (keeps hardware NVENC sessions bounded to <= 4
+    // even when hosting 4 tabs per GPU worker process!).
+    let mut proc_encoder = TabEncoderHandle::new(
+        shared
+            .chunk_dir
+            .join(format!("worker_{worker_idx:02}.h264")),
+        use_fast_h264,
+    );
 
     let mut run_result = (|| -> RenderResult<()> {
         let mut worker_ready = false;
         let mut seen_ready_tabs = vec![false; tabs];
         let mut idle_tabs: VecDeque<usize> = VecDeque::with_capacity(tabs);
-        let mut active_chunks: Vec<Option<ActiveTabChunk>> = (0..tabs).map(|_| None).collect();
-        let mut tab_exhausted = vec![false; tabs];
-        let mut in_flight: HashMap<usize, (u32, usize)> = HashMap::with_capacity(tabs);
+        // Up to 2 chunks in flight: `front` streams chronologically into `proc_encoder`, while
+        // `back` (lookahead) keeps sibling tabs busy while `front`'s last 1..T frames finish.
+        let mut chunk_pipeline: VecDeque<ProcessChunk> = VecDeque::with_capacity(2);
+        let mut queue_exhausted = false;
+        // tab_id -> (chunk_idx, local_idx, expected_frame, slot_id)
+        let mut in_flight: HashMap<usize, (usize, u32, u32, usize)> = HashMap::with_capacity(tabs);
 
         let drain_encoder_events = |shm: &mut ShmPool| -> RenderResult<()> {
             while let Ok(ev) = enc_evt_rx.try_recv() {
@@ -721,54 +827,91 @@ fn run_chunk_worker_loop(
             Ok(())
         };
 
+        let flush_ready_chunks = |chunk_pipeline: &mut VecDeque<ProcessChunk>,
+                                  proc_encoder: &mut TabEncoderHandle|
+         -> RenderResult<()> {
+            while let Some(front) = chunk_pipeline.front_mut() {
+                if !front.started_encoding {
+                    proc_encoder.ensure_started(
+                        &region,
+                        &job,
+                        pix_fmt,
+                        gop_frames,
+                        &cancel,
+                        &enc_evt_tx,
+                    )?;
+                    proc_encoder.begin_chunk(front.spec.chunk_idx)?;
+                    front.started_encoding = true;
+                }
+                while let Some(slot_id) = front.ready_slots.remove(&front.next_encode) {
+                    proc_encoder.write_slot(slot_id)?;
+                    front.next_encode += 1;
+                }
+                if front.next_encode >= front.spec.frame_count {
+                    chunk_pipeline.pop_front();
+                } else {
+                    break;
+                }
+            }
+            Ok(())
+        };
+
         let dispatch_idle_tabs = |idle_tabs: &mut VecDeque<usize>,
-                                  active_chunks: &mut [Option<ActiveTabChunk>],
-                                  tab_exhausted: &mut [bool],
-                                  tab_encoders: &mut [TabEncoderHandle],
+                                  chunk_pipeline: &mut VecDeque<ProcessChunk>,
+                                  queue_exhausted: &mut bool,
                                   shm: &mut ShmPool,
                                   worker: &mut WorkerProcess,
-                                  in_flight: &mut HashMap<usize, (u32, usize)>|
+                                  in_flight: &mut HashMap<usize, (usize, u32, u32, usize)>|
          -> RenderResult<()> {
             let mut deferred: Vec<usize> = Vec::new();
             while let Some(tab_id) = idle_tabs.pop_front() {
-                // Ensure this tab has an active chunk with remaining frames.
-                let need_new_chunk = match &active_chunks[tab_id] {
+                // Ensure the back chunk in `chunk_pipeline` has undispatched work (pulling at
+                // most one lookahead chunk once the current front chunk has dispatched all frames).
+                let need_chunk = match chunk_pipeline.back() {
                     None => true,
-                    Some(cur) => cur.next_local_idx >= cur.spec.frame_count,
-                };
-                if need_new_chunk {
-                    let _ = active_chunks[tab_id].take();
-                    let next = { shared.queue.lock().unwrap().pop_front() };
-                    match next {
-                        Some(spec) => {
-                            tab_encoders[tab_id].ensure_started(
-                                &region,
-                                &job,
-                                pix_fmt,
-                                gop_frames,
-                                &cancel,
-                                &enc_evt_tx,
-                            )?;
-                            tab_encoders[tab_id].begin_chunk(spec.chunk_idx)?;
-                            active_chunks[tab_id] = Some(ActiveTabChunk {
-                                spec,
-                                next_local_idx: 0,
-                            });
-                        }
-                        None => {
-                            tab_exhausted[tab_id] = true;
-                            continue;
-                        }
+                    Some(back) => {
+                        back.next_dispatch >= back.spec.frame_count && chunk_pipeline.len() < 2
                     }
+                };
+                if need_chunk && !*queue_exhausted {
+                    if let Some(spec) = shared.queue.lock().unwrap().pop_front() {
+                        chunk_pipeline.push_back(ProcessChunk {
+                            spec,
+                            next_dispatch: 0,
+                            next_encode: 0,
+                            started_encoding: false,
+                            ready_slots: BTreeMap::new(),
+                        });
+                    } else {
+                        *queue_exhausted = true;
+                    }
+                }
+
+                // Bound lookahead chunk dispatch to at most `tabs` frames until `front` drains so
+                // SHM slots can never fill with lookahead frames.
+                let can_dispatch_back = match chunk_pipeline.back() {
+                    None => false,
+                    Some(back) => {
+                        back.next_dispatch < back.spec.frame_count
+                            && (chunk_pipeline.len() == 1 || back.next_dispatch < tabs as u32)
+                    }
+                };
+                if !can_dispatch_back {
+                    if !*queue_exhausted || !chunk_pipeline.is_empty() {
+                        deferred.push(tab_id);
+                    }
+                    continue;
                 }
 
                 let Some(slot_id) = shm.acquire() else {
                     deferred.push(tab_id);
                     continue;
                 };
-                let cur = active_chunks[tab_id].as_mut().unwrap();
-                let frame = cur.spec.start_frame + cur.next_local_idx;
-                cur.next_local_idx += 1;
+                let back = chunk_pipeline.back_mut().unwrap();
+                let local_idx = back.next_dispatch;
+                let frame = back.spec.start_frame + local_idx;
+                let chunk_idx = back.spec.chunk_idx;
+                back.next_dispatch += 1;
                 if let Err(err) = worker.send_command(&WorkerCommand::AssignFrame {
                     tab_id,
                     frame,
@@ -777,7 +920,7 @@ fn run_chunk_worker_loop(
                     shm.release(slot_id);
                     return Err(err);
                 }
-                in_flight.insert(tab_id, (frame, slot_id));
+                in_flight.insert(tab_id, (chunk_idx, local_idx, frame, slot_id));
             }
             for tab_id in deferred {
                 idle_tabs.push_back(tab_id);
@@ -785,18 +928,18 @@ fn run_chunk_worker_loop(
             Ok(())
         };
 
-        // Main event loop: exits as soon as every tab is exhausted (no more chunks) and no frame
-        // is still in flight on CEF.
+        // Main event loop: exits once all ready tabs have finished every assigned chunk and the
+        // pipeline has flushed every frame into the encoder.
         loop {
             drain_encoder_events(&mut shm_pool)?;
             if shared.is_stopped(&cancel) {
                 return Ok(());
             }
+            flush_ready_chunks(&mut chunk_pipeline, &mut proc_encoder)?;
             dispatch_idle_tabs(
                 &mut idle_tabs,
-                &mut active_chunks,
-                &mut tab_exhausted,
-                &mut tab_encoders,
+                &mut chunk_pipeline,
+                &mut queue_exhausted,
                 &mut shm_pool,
                 &mut worker,
                 &mut in_flight,
@@ -804,7 +947,8 @@ fn run_chunk_worker_loop(
 
             let all_tabs_done = worker_ready
                 && seen_ready_tabs.iter().all(|&r| r)
-                && tab_exhausted.iter().all(|&d| d)
+                && queue_exhausted
+                && chunk_pipeline.is_empty()
                 && in_flight.is_empty();
             if all_tabs_done {
                 break;
@@ -812,7 +956,7 @@ fn run_chunk_worker_loop(
 
             // If idle tabs are waiting solely on an encoder slot release, wait briefly on encoder.
             if !idle_tabs.is_empty() && shm_pool.free_count() == 0 {
-                match enc_evt_rx.recv_timeout(Duration::from_millis(10)) {
+                match enc_evt_rx.recv_timeout(Duration::from_millis(2)) {
                     Ok(PersistentEncEvt::SlotReleased { slot_id }) => {
                         shm_pool.release(slot_id);
                         shared.on_frame_encoded();
@@ -871,7 +1015,8 @@ fn run_chunk_worker_loop(
                         frame,
                         slot_id,
                     } => {
-                        let Some((expected_frame, expected_slot)) = in_flight.remove(&tab_id)
+                        let Some((chunk_idx, local_idx, expected_frame, expected_slot)) =
+                            in_flight.remove(&tab_id)
                         else {
                             return Err(StructuredError::new(
                                 ErrorCode::InternalError,
@@ -892,7 +1037,22 @@ fn run_chunk_worker_loop(
                                 false,
                             ));
                         }
-                        tab_encoders[tab_id].write_slot(slot_id)?;
+                        if let Some(chunk) = chunk_pipeline
+                            .iter_mut()
+                            .find(|c| c.spec.chunk_idx == chunk_idx)
+                        {
+                            chunk.ready_slots.insert(local_idx, slot_id);
+                        } else {
+                            return Err(StructuredError::new(
+                                ErrorCode::InternalError,
+                                format!(
+                                    "Worker {worker_idx} received FrameReady for inactive chunk {chunk_idx}."
+                                ),
+                                "Internal chunk pipeline invariant violation.",
+                                false,
+                            ));
+                        }
+                        flush_ready_chunks(&mut chunk_pipeline, &mut proc_encoder)?;
                         idle_tabs.push_back(tab_id);
                     }
                     WorkerMessage::TabError { error, .. } | WorkerMessage::Error(error) => {
@@ -929,15 +1089,13 @@ fn run_chunk_worker_loop(
     worker.close_cmd_pipe();
 
     let abort_encoders = run_result.is_err() || shared.is_stopped(&cancel);
-    let mut completed_streams = Vec::with_capacity(tabs);
-    for enc in tab_encoders {
-        match enc.finish_or_abort(abort_encoders) {
-            Ok(Some(entry)) => completed_streams.push(entry),
-            Ok(None) => {}
-            Err(err) => {
-                if run_result.is_ok() {
-                    run_result = Err(err);
-                }
+    let mut completed_streams = Vec::with_capacity(1);
+    match proc_encoder.finish_or_abort(abort_encoders) {
+        Ok(Some(entry)) => completed_streams.push(entry),
+        Ok(None) => {}
+        Err(err) => {
+            if run_result.is_ok() {
+                run_result = Err(err);
             }
         }
     }
@@ -988,17 +1146,23 @@ pub fn run_chunked_render_job(
 
     let pix_fmt = cef_rs_core::planned_pixel_format_for_job(
         &capture,
-        false,
+        job.backend.is_gpu(),
         job.width,
         job.height,
         cef_rs_core::PINNED_CEF_MAJOR_FOR_CAPTURE,
         cef_rs_encoder::detect_gpu_vendor_strings(),
     );
-    let use_fast_h264 = should_use_fast_h264_encoder(&job.encoding, pix_fmt);
-    let (chunks, gop_frames) =
-        plan_chunks_with_tapering(job.total_frames, job.fps, job.workers, use_fast_h264);
+    let use_fast_h264 = should_use_fast_h264_for_backend(&job.encoding, pix_fmt, job.backend);
+    let (chunks, gop_frames) = plan_chunks_for_backend(
+        job.total_frames,
+        job.fps,
+        job.workers,
+        use_fast_h264,
+        job.backend.is_gpu(),
+    );
     let total_chunks = chunks.len();
-    let (process_count, tabs_per_proc) = plan_worker_topology(job.workers, total_chunks);
+    let (process_count, tabs_per_proc) =
+        plan_worker_topology_for_backend(job.backend, job.workers, total_chunks);
 
     let chunk_temp_dir = tempfile::Builder::new()
         .prefix("cef-rs-chunks-")
@@ -1026,8 +1190,12 @@ pub fn run_chunked_render_job(
         on_progress: on_progress.clone(),
     });
 
-    let mut extra_env = cpu_worker_extra_env(true);
-    if std::env::var_os("CEF_RS_RASTER_THREADS").is_none() {
+    let mut extra_env = if job.backend.is_gpu() {
+        Vec::new()
+    } else {
+        cpu_worker_extra_env(true)
+    };
+    if !job.backend.is_gpu() && std::env::var_os("CEF_RS_RASTER_THREADS").is_none() {
         let raster_threads = if process_count <= 6 { "2" } else { "1" };
         extra_env.push((
             "CEF_RS_RASTER_THREADS".to_string(),
@@ -1236,6 +1404,30 @@ mod tests {
         assert_eq!(plan_worker_topology(8, 120), (8, 1));
         assert_eq!(plan_worker_topology(6, 120), (6, 1));
         assert_eq!(plan_worker_topology(12, 2), (2, 1));
+    }
+
+    #[test]
+    fn plan_worker_topology_gpu_packs_tabs_and_caps_nvenc_sessions() {
+        assert_eq!(
+            plan_worker_topology_for_backend(RenderBackend::GpuEgl, 8, 60),
+            (2, 4)
+        );
+        assert_eq!(
+            plan_worker_topology_for_backend(RenderBackend::GpuEgl, 12, 60),
+            (3, 4)
+        );
+        assert_eq!(
+            plan_worker_topology_for_backend(RenderBackend::GpuEgl, 16, 60),
+            (4, 4)
+        );
+        assert_eq!(
+            plan_worker_topology_for_backend(RenderBackend::GpuEgl, 24, 60),
+            (4, 4)
+        );
+        assert_eq!(
+            plan_worker_topology_for_backend(RenderBackend::GpuEgl, 6, 60),
+            (2, 3)
+        );
     }
 
     #[test]

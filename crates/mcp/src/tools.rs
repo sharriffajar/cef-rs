@@ -1,9 +1,9 @@
 use crate::job_manager::JobManager;
 use base64::Engine;
 use cef_rs_core::{
-    default_workers, expand_preview_paths, AlphaCodec, AlphaMode, BeginFrameMode, CaptureConfig,
-    CaptureMode, EncoderPreset, EncodingConfig, ErrorCode, JobStatus, PreviewJob, RenderBackend,
-    RenderJob, StructuredError,
+    default_workers_for_backend, expand_preview_paths, AlphaCodec, AlphaMode, BeginFrameMode,
+    CaptureConfig, CaptureMode, EncoderPreset, EncodingConfig, ErrorCode, JobStatus, PreviewJob,
+    RenderBackend, RenderJob, StructuredError,
 };
 use cef_rs_runtime::{resolve_capture_config, run_doctor, DoctorReport};
 use rmcp::model::{CallToolResult, ContentBlock};
@@ -378,7 +378,9 @@ pub async fn handle_start_render_job(
         backend,
         output_path: params.output_path,
         audio_path: params.audio_path,
-        workers: params.workers.unwrap_or_else(default_workers),
+        workers: params
+            .workers
+            .unwrap_or_else(|| default_workers_for_backend(backend)),
         encoding: EncodingConfig {
             crf: params.crf.unwrap_or(18),
             preset,
