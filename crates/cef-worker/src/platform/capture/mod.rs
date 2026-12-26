@@ -331,7 +331,7 @@ impl CaptureRing {
         }
     }
 
-    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_busy(&self, slot: usize) -> bool {
         self.busy.get(slot).copied().unwrap_or(false)
     }
@@ -473,6 +473,10 @@ pub fn pack_nv12_to_shm(
 }
 
 /// Decodes a 4-byte sentinel in BGRA_8888 or RGBA_8888 byte order, requiring alpha == 255.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
 pub fn decode_sentinel_pixel(pixel: [u8; 4], pix_fmt: PixelFormat) -> Option<u32> {
     if pixel[3] != 255 {
         return None;

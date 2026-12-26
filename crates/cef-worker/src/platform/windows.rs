@@ -16,7 +16,6 @@ pub mod shm {
         ptr: NonNull<u8>,
         slot_count: usize,
         slot_bytes: usize,
-        total_bytes: usize,
         width: u32,
         height: u32,
     }
@@ -126,7 +125,6 @@ pub mod shm {
             ptr,
             slot_count,
             slot_bytes,
-            total_bytes,
             width,
             height,
         })
