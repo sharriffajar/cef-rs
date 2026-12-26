@@ -14,6 +14,7 @@ pub mod linux_dmabuf;
 pub mod macos_iosurface;
 #[cfg(target_os = "windows")]
 pub mod win_d3d11;
+pub mod yuv420p;
 
 /// Descriptor of a frame whose paint is ready to be verified and copied into SHM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

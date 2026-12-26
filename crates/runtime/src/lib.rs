@@ -2,6 +2,7 @@
 //! This crate has ZERO `libcef` linkage.
 
 pub mod capture;
+pub mod chunked_render;
 pub mod doctor;
 pub mod orchestrator;
 pub mod platform;

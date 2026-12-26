@@ -421,7 +421,7 @@ tabs = int(arg('--tabs', '1'))
 slot_count = int(arg('--slot-count', '6'))
 width = int(arg('--width', '16'))
 height = int(arg('--height', '16'))
-slot_bytes = width * height * 4
+slot_bytes = os.fstat(shm_fd).st_size // slot_count
 mm = mmap.mmap(shm_fd, slot_count * slot_bytes, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
 def send(obj):
     os.write(progress_fd, (json.dumps(obj, separators=(',', ':')) + '\n').encode())
@@ -458,7 +458,8 @@ while True:
         r#"#!/usr/bin/env python3
 import sys
 out = sys.argv[-1]
-frame_bytes = 16 * 16 * 4
+pix_fmt = sys.argv[sys.argv.index('-pix_fmt') + 1] if '-pix_fmt' in sys.argv else 'bgra'
+frame_bytes = 16 * 16 * 3 // 2 if pix_fmt in ('yuv420p', 'nv12') else 16 * 16 * 4
 markers = []
 while True:
     chunk = sys.stdin.buffer.read(frame_bytes)

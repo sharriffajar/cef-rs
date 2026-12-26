@@ -568,6 +568,10 @@ fn main() {
             cef_major,
             cef_rs_encoder::detect_gpu_vendor_strings(),
         ) {
+            caps.pix_fmt = planned_pix_fmt;
+            caps.frame_bytes = planned_pix_fmt
+                .frame_bytes(args.width, args.height)
+                .unwrap_or(0);
             caps.begin_frame_active = begin_frame_active;
             if let Some(reason) = &caps.fallback_reason {
                 eprintln!("[cef-rs] {reason}");
@@ -797,9 +801,9 @@ fn main() {
         }
 
         let max_sleep = if any_active || close_initiated {
-            Duration::from_millis(1)
-        } else {
             Duration::from_millis(8)
+        } else {
+            Duration::from_millis(16)
         };
 
         {

@@ -139,6 +139,33 @@ pub mod shm {
             self.height
         }
 
+        pub fn slot_bytes(&self) -> usize {
+            self.slot_bytes
+        }
+
+        pub fn with_slot_mut<F>(&self, slot_id: usize, f: F) -> RenderResult<()>
+        where
+            F: FnOnce(&mut [u8]),
+        {
+            if slot_id >= self.slot_count {
+                return Err(StructuredError::new(
+                    ErrorCode::InternalError,
+                    format!(
+                        "Assigned slot_id {slot_id} out of range (slot_count={}).",
+                        self.slot_count
+                    ),
+                    "Internal IPC slot index mismatch.",
+                    false,
+                ));
+            }
+            let offset = slot_id * self.slot_bytes;
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(offset), self.slot_bytes)
+            };
+            f(dst);
+            Ok(())
+        }
+
         pub fn write_slot(&self, slot_id: usize, data: &[u8]) -> RenderResult<()> {
             if slot_id >= self.slot_count {
                 return Err(StructuredError::new(

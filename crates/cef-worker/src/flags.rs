@@ -154,6 +154,41 @@ impl WorkerArgs {
     }
 }
 
+/// Returns true on Linux hosts where Mesa software EGL (`libEGL_mesa` + `swrast_dri`) is
+/// installed, enabling hybrid Skia-CPU compositing + Mesa `llvmpipe` WebGL2 acceleration.
+#[cfg(target_os = "linux")]
+pub fn linux_mesa_llvmpipe_available() -> bool {
+    const DRI_PATHS: &[&str] = &[
+        "/usr/lib/x86_64-linux-gnu/dri/swrast_dri.so",
+        "/usr/lib/aarch64-linux-gnu/dri/swrast_dri.so",
+        "/usr/lib64/dri/swrast_dri.so",
+        "/usr/lib/dri/swrast_dri.so",
+    ];
+    const EGL_PATHS: &[&str] = &[
+        "/usr/lib/x86_64-linux-gnu/libEGL_mesa.so.0",
+        "/lib/x86_64-linux-gnu/libEGL_mesa.so.0",
+        "/usr/lib/aarch64-linux-gnu/libEGL_mesa.so.0",
+        "/lib/aarch64-linux-gnu/libEGL_mesa.so.0",
+        "/usr/lib64/libEGL_mesa.so.0",
+        "/usr/lib/libEGL_mesa.so.0",
+    ];
+    DRI_PATHS.iter().any(|p| std::path::Path::new(p).exists())
+        && EGL_PATHS.iter().any(|p| std::path::Path::new(p).exists())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn linux_mesa_llvmpipe_available() -> bool {
+    false
+}
+
+fn should_use_cpu_mesa_egl() -> bool {
+    match std::env::var("CEF_RS_CPU_GL").ok().as_deref() {
+        Some(v) if v.eq_ignore_ascii_case("swiftshader") => false,
+        Some(v) if v.eq_ignore_ascii_case("llvmpipe") || v.eq_ignore_ascii_case("egl") => true,
+        _ => linux_mesa_llvmpipe_available(),
+    }
+}
+
 /// Computes Chromium/CEF switches for the backend. Guardrail #1: NEVER emits `--disable-gpu`.
 /// Includes safe headless memory-trimming switches to keep shared multi-tab PSS compact.
 pub fn chromium_switches_for_backend(
@@ -170,10 +205,15 @@ pub fn chromium_switches_for_backend(
         ("disable-extensions", None),
         ("disable-component-update", None),
         ("disable-background-networking", None),
+        ("disable-ipc-flooding-protection", None),
+        ("run-all-compositor-stages-before-draw", None),
+        ("disable-new-content-rendering-timeout", None),
         ("use-gl", Some("angle")),
     ];
 
+    let use_cpu_egl = !backend.is_gpu() && should_use_cpu_mesa_egl();
     let angle = match backend {
+        RenderBackend::CpuSwiftShader if use_cpu_egl => "gl-egl",
         RenderBackend::CpuSwiftShader => "swiftshader",
         RenderBackend::GpuVulkan => "vulkan",
         RenderBackend::GpuEgl => "gl-egl",
@@ -189,7 +229,20 @@ pub fn chromium_switches_for_backend(
         switches.push(("enable-gpu-rasterization", None));
         switches.push(("ignore-gpu-blocklist", None));
     } else {
-        switches.push(("enable-unsafe-swiftshader", None));
+        if use_cpu_egl {
+            switches.push(("ignore-gpu-blocklist", None));
+        } else {
+            switches.push(("enable-unsafe-swiftshader", None));
+        }
+        switches.push(("disable-gpu-compositing", None));
+        switches.push(("force-color-profile", Some("srgb")));
+        switches.push(("disable-lcd-text", None));
+        switches.push(("disable-smooth-scrolling", None));
+        match std::env::var("CEF_RS_RASTER_THREADS").ok().as_deref() {
+            Some("1") => switches.push(("num-raster-threads", Some("1"))),
+            Some("2") => switches.push(("num-raster-threads", Some("2"))),
+            _ => {}
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -258,6 +311,8 @@ mod tests {
                 "disable-extensions",
                 "disable-component-update",
                 "disable-background-networking",
+                "run-all-compositor-stages-before-draw",
+                "disable-new-content-rendering-timeout",
             ] {
                 assert!(
                     sw.iter().any(|(k, _)| *k == trim),
@@ -268,9 +323,25 @@ mod tests {
                 assert!(sw.iter().any(|(k, _)| *k == "ignore-gpu-blocklist"));
                 assert!(sw.iter().any(|(k, _)| *k == "enable-gpu-rasterization"));
                 assert!(!sw.iter().any(|(k, _)| *k == "enable-unsafe-swiftshader"));
+                assert!(!sw.iter().any(|(k, _)| *k == "disable-gpu-compositing"));
             } else {
-                assert!(sw.iter().any(|(k, _)| *k == "enable-unsafe-swiftshader"));
-                assert!(!sw.iter().any(|(k, _)| *k == "ignore-gpu-blocklist"));
+                // CPU backend intentionally uses software HTML/CSS compositing (`--disable-gpu-compositing`)
+                // while keeping ANGLE WebGL active via either bundled SwiftShader or Linux Mesa EGL.
+                assert!(sw.iter().any(|(k, _)| *k == "disable-gpu-compositing"));
+                let is_swiftshader = sw
+                    .iter()
+                    .any(|(k, v)| *k == "use-angle" && *v == Some("swiftshader"))
+                    && sw.iter().any(|(k, _)| *k == "enable-unsafe-swiftshader")
+                    && !sw.iter().any(|(k, _)| *k == "ignore-gpu-blocklist");
+                let is_mesa_egl = sw
+                    .iter()
+                    .any(|(k, v)| *k == "use-angle" && *v == Some("gl-egl"))
+                    && sw.iter().any(|(k, _)| *k == "ignore-gpu-blocklist")
+                    && !sw.iter().any(|(k, _)| *k == "enable-unsafe-swiftshader");
+                assert!(
+                    is_swiftshader || is_mesa_egl,
+                    "CpuSwiftShader must select either bundled SwiftShader or Linux Mesa EGL: {sw:?}"
+                );
             }
             if backend == RenderBackend::GpuVulkan {
                 assert!(sw
@@ -303,6 +374,9 @@ mod gpu_flag_audit_tests {
         ] {
             let switches = chromium_switches_for_backend(backend);
             for flag in forbidden {
+                if flag == "disable-gpu-compositing" && !backend.is_gpu() {
+                    continue;
+                }
                 assert!(
                     !switches.iter().any(|(name, _)| *name == flag),
                     "{backend:?} emitted forbidden flag --{flag}"
