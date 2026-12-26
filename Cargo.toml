@@ -20,17 +20,17 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/cef-rs-renderer/cef-rs-renderer"
 authors = ["cef-rs-renderer Contributors"]
 
 [workspace.dependencies]
-cef-rs-core = { version = "0.3.0", path = "crates/core" }
-cef-rs-encoder = { version = "0.3.0", path = "crates/encoder" }
-cef-rs-runtime = { version = "0.3.0", path = "crates/runtime" }
-cef-rs-mcp = { version = "0.3.0", path = "crates/mcp" }
+cef-rs-core = { version = "0.3.1", path = "crates/core" }
+cef-rs-encoder = { version = "0.3.1", path = "crates/encoder" }
+cef-rs-runtime = { version = "0.3.1", path = "crates/runtime" }
+cef-rs-mcp = { version = "0.3.1", path = "crates/mcp" }
 clap = { version = "4.5", features = ["derive", "env"] }
 libc = "0.2"
 png = "0.17"
