@@ -321,11 +321,9 @@ fn i31_audio_mux_ffmpeg_arguments_are_constructed_correctly() {
         .any(|w| w[0] == "-i" && w[1] != "pipe:0"));
 }
 
-/// S-08 confirmed counterexample: `temp_output_path_for` uses a deterministic shared name with
-/// no pid/nonce, so two concurrent pipes for the same output path share one temp file. Aborting
-/// the first deletes the second's temp, and the second finish fails to rename.
+/// S-08 fixed: concurrent `FfmpegPipe` instances targeting the same output path use unique
+/// per-invocation hidden temp files so aborting one never deletes another's temp file.
 #[test]
-#[ignore = "known counterexample S-08: deterministic temp path collides across concurrent pipelines"]
 fn known_counterexample_s08_concurrent_same_output_temp_collision() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempdir().unwrap();
@@ -376,10 +374,9 @@ fn known_counterexample_s08_concurrent_same_output_temp_collision() {
     );
 }
 
-/// S-12 confirmed gap: `PngSink::finish` returns `Ok(())` without checking that every planned
-/// target path was written.
+/// S-12 fixed: `PngSink::finish` rejects incomplete completion when fewer than all planned
+/// target paths were written.
 #[test]
-#[ignore = "known gap S-12: PngSink::finish succeeds with unwritten target paths"]
 fn known_gap_s12_png_sink_finish_without_all_targets_succeeds() {
     let root = tempdir().unwrap();
     let targets = vec![
@@ -396,10 +393,9 @@ fn known_gap_s12_png_sink_finish_without_all_targets_succeeds() {
     );
 }
 
-/// S-14 confirmed gap: `FfmpegPipe` does not track expected frame count/sequence, so direct
-/// callers can write duplicate/out-of-order frames and `finish_pipe` still reports success.
+/// S-14 fixed: `FfmpegPipe` enforces strictly ascending frame indices starting at 0, rejecting
+/// out-of-order and duplicate writes immediately with `EncoderFailed`.
 #[test]
-#[ignore = "known gap S-14: FfmpegPipe does not validate frame sequence/count"]
 fn known_gap_s14_ffmpeg_pipe_accepts_duplicate_or_out_of_order_frames() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempdir().unwrap();
@@ -424,22 +420,21 @@ fn known_gap_s14_ffmpeg_pipe_accepts_duplicate_or_out_of_order_frames() {
     })
     .unwrap();
     let frame = vec![0u8; 16 * 16 * 4];
-    // Duplicate and out-of-order frame indices are not rejected.
-    pipe.write_bgra_frame(5, &frame).unwrap();
-    pipe.write_bgra_frame(5, &frame).unwrap();
-    pipe.write_bgra_frame(1, &frame).unwrap();
-    let res = pipe.finish_pipe();
-    assert!(
-        res.is_err(),
-        "FfmpegPipe must reject duplicate/out-of-order frame writes"
-    );
+    // Out-of-order initial frame index 5 is rejected immediately.
+    let err = pipe.write_bgra_frame(5, &frame).unwrap_err();
+    assert_eq!(err.code, ErrorCode::EncoderFailed);
+    assert_eq!(err.failed_frame, Some(5));
+    // Valid frame 0 succeeds, then duplicate frame 0 is rejected immediately.
+    pipe.write_bgra_frame(0, &frame).unwrap();
+    let dup = pipe.write_bgra_frame(0, &frame).unwrap_err();
+    assert_eq!(dup.code, ErrorCode::EncoderFailed);
+    assert_eq!(dup.failed_frame, Some(0));
+    pipe.abort_pipe();
 }
 
-/// S-14 confirmed gap: `finish_pipe` has no timeout waiting on the FFmpeg child; a hung child
-/// blocks finalization indefinitely. The test detects the hang, kills the child for cleanup,
-/// and then asserts the bounded-finish invariant (which fails).
+/// S-14 fixed: `finish_pipe_with_timeout` bounds waiting on a hung FFmpeg child, kills and reaps
+/// it cleanly, removes the temp file, and returns `EncoderFailed`.
 #[test]
-#[ignore = "known gap S-14: finish_pipe blocks forever waiting on a hung ffmpeg child"]
 fn known_gap_s14_finish_pipe_has_no_child_wait_timeout() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempdir().unwrap();
@@ -463,20 +458,15 @@ fn known_gap_s14_finish_pipe_has_no_child_wait_timeout() {
         prefer_nvenc: false,
     })
     .unwrap();
-    let pid = pipe.child_id();
     let (tx, rx) = mpsc::channel();
     let handle = std::thread::spawn(move || {
-        let _ = tx.send(pipe.finish_pipe());
+        let _ = tx.send(pipe.finish_pipe_with_timeout(Duration::from_millis(100)));
     });
-    let finished = rx.recv_timeout(Duration::from_millis(300)).is_ok();
-    // Cleanup: kill the hung process group/process so the thread can finish.
-    let _ = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("kill -KILL {pid}"))
-        .status();
-    let _ = handle.join();
-    assert!(
-        finished,
-        "finish_pipe did not return within 300ms for a hung ffmpeg child"
-    );
+    let result = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("finish_pipe_with_timeout must return promptly for a hung child");
+    handle.join().unwrap();
+    let err = result.unwrap_err();
+    assert_eq!(err.code, ErrorCode::EncoderFailed);
+    assert!(!output.exists());
 }

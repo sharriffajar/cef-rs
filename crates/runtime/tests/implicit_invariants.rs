@@ -491,11 +491,9 @@ with open(out, 'wb') as f:
     assert_eq!(fs::read(&output).unwrap(), b"fake-mp4");
 }
 
-/// S-01 confirmed counterexample: `reap_zombies_nonblocking` uses global `waitpid(-1, WNOHANG)`.
-/// A preview job completion in this test process steals the exit status of an unrelated direct
-/// child that has already exited, so the unrelated child's `wait()` fails with `ECHILD`.
+/// S-01 regression test: worker cleanup reaps only the worker's own process group and never
+/// steals the exit status of an unrelated direct child.
 #[test]
-#[ignore = "known counterexample S-01: global waitpid(-1) reaps an unrelated child's exit status"]
 fn known_counterexample_s01_reap_zombies_steals_unrelated_child_status() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempdir().unwrap();
@@ -548,11 +546,9 @@ fn known_counterexample_s01_reap_zombies_steals_unrelated_child_status() {
     assert_eq!(status.unwrap().code(), Some(7));
 }
 
-/// S-03 confirmed counterexample: `run_preview_job` trusts the `path` field of `PreviewWritten`
-/// and only checks its count. A worker reporting an arbitrary path outside `allowed_dir` with
-/// the right count makes the job succeed and returns the untrusted path.
+/// S-03 regression test: `run_preview_job` revalidates every worker-reported `PreviewWritten`
+/// path against `allowed_dir` and the validated target set, rejecting any escaped path.
 #[test]
-#[ignore = "known counterexample S-03: PreviewWritten path is not revalidated against allowed_dir"]
 fn known_counterexample_s03_preview_written_path_not_revalidated() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempdir().unwrap();
@@ -593,28 +589,18 @@ fn known_counterexample_s03_preview_written_path_not_revalidated() {
         cef_dir: Some(cef_dir),
     };
     let job = preview_job(validated.clone(), vec![0]);
-    let res = run_preview_job(&ctx, &job, CancellationHandle::new());
-    match res {
-        Ok(result) => {
-            let canonical_allowed = fs::canonicalize(&allowed).unwrap();
-            assert!(
-                result.output_paths.iter().all(|p| fs::canonicalize(p)
-                    .map(|c| c.starts_with(&canonical_allowed))
-                    .unwrap_or(false)),
-                "worker-reported path escaped allowed_dir: {:?}",
-                result.output_paths
-            );
-            assert_eq!(result.output_paths, vec![validated]);
-        }
-        Err(err) => panic!("worker-reported escape was not rejected as an error: {err:?}"),
-    }
+    let err = run_preview_job(&ctx, &job, CancellationHandle::new())
+        .expect_err("worker-reported path outside allowed_dir must be rejected");
+    assert_eq!(
+        err.code,
+        ErrorCode::SecurityPolicyDenied,
+        "expected SecurityPolicyDenied for escaped PreviewWritten path, got {err:?}"
+    );
 }
 
-/// S-04 confirmed counterexample: `TabReady` is accepted without checking that `tab_id` is in
-/// `0..tabs` or not duplicated. A render job with `TabReady { tab_id: 99 }` does not fail with a
-/// protocol error; it hangs until an external cancellation.
+/// S-04 regression test: `TabReady` validates that `tab_id` is in `0..tabs` and not duplicated,
+/// rejecting unknown tab IDs immediately as a protocol violation.
 #[test]
-#[ignore = "known counterexample S-04: unknown TabReady is accepted and hangs until cancellation"]
 fn known_counterexample_s04_unknown_tab_ready_hangs_until_cancel() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempdir().unwrap();
@@ -661,10 +647,9 @@ fn known_counterexample_s04_unknown_tab_ready_hangs_until_cancel() {
     );
 }
 
-/// S-05 confirmed gap: the render version gate only runs when a `WorkerReady` message arrives;
-/// a worker that omits `WorkerReady` and directly emits `TabReady` bypasses the handshake.
+/// S-05 regression test: render rejects any worker that emits `TabReady` or `FrameReady`
+/// without first completing the `WorkerReady` handshake.
 #[test]
-#[ignore = "known gap S-05: render accepts a worker that never sends WorkerReady"]
 fn known_gap_s05_render_worker_may_omit_worker_ready() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempdir().unwrap();
@@ -719,12 +704,9 @@ while True:
     );
 }
 
-/// S-10 confirmed gap: a preview worker that writes all expected `PreviewWritten`/`Completed`
-/// lines but keeps the progress pipe open blocks `run_preview_job` in `read_messages`/`read_line`
-/// indefinitely; no wait/read timeout exists. The test detects the hang, then kills the worker so
-/// the process can exit deterministically.
+/// S-10 regression test: `run_preview_job` stops reading upon `Completed` and bounds worker
+/// exit waiting so a worker keeping the progress pipe open cannot block indefinitely.
 #[test]
-#[ignore = "known gap S-10: preview blocks on open progress pipe after Completed"]
 fn known_gap_s10_preview_blocks_on_open_progress_pipe() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempdir().unwrap();
@@ -788,11 +770,9 @@ fn known_gap_s10_preview_blocks_on_open_progress_pipe() {
     );
 }
 
-/// S-13 confirmed edge gap: `plan_child_fd_ops_multi` protects/stages sources colliding with
-/// STDOUT or mapping targets, but not a source equal to STDERR_FILENO. If a pipe source is fd 2,
-/// phase 3 `dup2(2, 1)` redirects stdout to the IPC pipe source instead of stderr.
+/// S-13 regression test: `plan_child_fd_ops_multi` stages sources colliding with `STDERR_FILENO`
+/// and avoids redirecting stdout to an IPC pipe when fd 2 was reused as a pipe descriptor.
 #[test]
-#[ignore = "known counterexample S-13: source fd 2 not staged; stdout redirected to IPC source"]
 fn known_counterexample_s13_fd2_source_not_staged() {
     // mappings: progress write source is fd 2 (stderr number reused after parent closed stderr).
     // close_fds: fd 7 is some parent fd that must be closed.

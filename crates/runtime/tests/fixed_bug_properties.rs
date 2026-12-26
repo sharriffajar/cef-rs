@@ -685,12 +685,9 @@ proptest! {
     }
 }
 
-/// F-03 residual gap counterexample (isolated): invalid UTF-8 bytes trigger `read_line`'s
-/// `InvalidData` error, which `read_messages` maps to `InternalError` WITHOUT the line number or
-/// ≤160-char payload preview required by the F-03 invariant for nonblank lines. Kept ignored and
-/// reported explicitly rather than weakening the assertion.
+/// F-03: invalid UTF-8 bytes in worker IPC output yield a structured `InternalError` naming the
+/// exact line number and a bounded <=160-char lossy payload preview.
 #[test]
-#[ignore = "known residual gap: invalid UTF-8 read_line error lacks line number/preview"]
 fn known_gap_f03_invalid_utf8_line_reports_line_number_and_preview() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempdir().unwrap();

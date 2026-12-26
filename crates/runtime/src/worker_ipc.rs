@@ -1,6 +1,6 @@
 use crate::platform;
 use cef_rs_core::{ErrorCode, RenderResult, StructuredError, WorkerCommand, WorkerMessage};
-use std::io::{self, BufRead, BufReader, ErrorKind, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -194,13 +194,116 @@ pub(crate) fn is_clean_teardown_ipc_error(err: &io::Error) -> bool {
     )
 }
 
-fn worker_ipc_read_error(err: io::Error) -> StructuredError {
+pub(crate) fn worker_ipc_read_error(err: io::Error) -> StructuredError {
     StructuredError::new(
         ErrorCode::InternalError,
         format!("Failed reading worker IPC stream: {err}"),
         "Retry the render; worker IPC channel closed unexpectedly.",
         true,
     )
+}
+
+/// Hard upper bound for one worker NDJSON IPC line so a malformed or hostile stream without
+/// newlines cannot exhaust host memory.
+pub(crate) const MAX_IPC_LINE_BYTES: usize = 1024 * 1024;
+
+pub(crate) enum BoundedLine {
+    Eof,
+    Line,
+    ExceededLimit,
+}
+
+/// Reads a single newline-delimited byte slice up to `max_bytes`, retrying `EINTR`.
+pub(crate) fn read_bounded_ipc_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<BoundedLine> {
+    buf.clear();
+    let limit = max_bytes.saturating_add(1);
+    loop {
+        let remaining = limit.saturating_sub(buf.len());
+        if remaining == 0 {
+            return Ok(BoundedLine::ExceededLimit);
+        }
+        match reader
+            .by_ref()
+            .take(remaining as u64)
+            .read_until(b'\n', buf)
+        {
+            Ok(0) => {
+                return Ok(if buf.is_empty() {
+                    BoundedLine::Eof
+                } else {
+                    BoundedLine::Line
+                });
+            }
+            Ok(_) => {
+                if buf.ends_with(b"\n") {
+                    return Ok(if buf.len() > max_bytes {
+                        BoundedLine::ExceededLimit
+                    } else {
+                        BoundedLine::Line
+                    });
+                }
+                if buf.len() > max_bytes {
+                    return Ok(BoundedLine::ExceededLimit);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+pub(crate) fn ipc_line_too_long_error(
+    raw: &[u8],
+    line_no: u64,
+    max_bytes: usize,
+) -> StructuredError {
+    let preview: String = String::from_utf8_lossy(&raw[..raw.len().min(640)])
+        .trim()
+        .chars()
+        .take(160)
+        .collect();
+    StructuredError::new(
+        ErrorCode::InternalError,
+        format!(
+            "Worker IPC message on line {line_no} exceeded maximum length of {max_bytes} bytes (payload: {preview})"
+        ),
+        "Rebuild and reinstall cef-rs-worker from the same revision as cef-rs-renderer.",
+        false,
+    )
+}
+
+/// Validates UTF-8 and parses one NDJSON progress line from raw bytes. Returns `Ok(None)` for
+/// blank lines and reports line number + bounded <=160-char preview on invalid UTF-8 or JSON.
+pub(crate) fn parse_worker_message_bytes(
+    raw: &[u8],
+    line_no: u64,
+) -> RenderResult<Option<WorkerMessage>> {
+    match std::str::from_utf8(raw) {
+        Ok(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                parse_worker_message_line(trimmed, line_no).map(Some)
+            }
+        }
+        Err(utf8_err) => {
+            let lossy = String::from_utf8_lossy(raw);
+            let preview: String = lossy.trim().chars().take(160).collect();
+            Err(StructuredError::new(
+                ErrorCode::InternalError,
+                format!(
+                    "Malformed worker IPC message on line {line_no}: invalid UTF-8 ({utf8_err}) (payload: {preview})"
+                ),
+                "Rebuild and reinstall cef-rs-worker from the same revision as cef-rs-renderer.",
+                false,
+            ))
+        }
+    }
 }
 
 fn read_message_stream<R, F, P>(
@@ -213,17 +316,18 @@ where
     F: FnMut(WorkerMessage),
     P: FnMut() -> bool,
 {
-    let mut line = String::new();
+    let mut line = Vec::with_capacity(256);
     let mut line_no: u64 = 0;
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => return Ok(()),
-            Ok(_) => {
+        match read_bounded_ipc_line(reader, &mut line, MAX_IPC_LINE_BYTES) {
+            Ok(BoundedLine::Eof) => return Ok(()),
+            Ok(BoundedLine::ExceededLimit) => {
                 line_no += 1;
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    let msg = parse_worker_message_line(trimmed, line_no)?;
+                return Err(ipc_line_too_long_error(&line, line_no, MAX_IPC_LINE_BYTES));
+            }
+            Ok(BoundedLine::Line) => {
+                line_no += 1;
+                if let Some(msg) = parse_worker_message_bytes(&line, line_no)? {
                     on_message(msg);
                 }
             }
@@ -567,6 +671,28 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::InternalError);
         assert!(err.message.contains("Failed reading worker IPC stream"));
+    }
+
+    #[test]
+    fn bounded_ipc_line_reader_rejects_oversized_and_invalid_utf8_lines_with_preview() {
+        let mut buf = Vec::new();
+        let oversized = vec![b'a'; 128];
+        let mut reader = BufReader::new(io::Cursor::new(oversized));
+        assert!(matches!(
+            read_bounded_ipc_line(&mut reader, &mut buf, 64).unwrap(),
+            BoundedLine::ExceededLimit
+        ));
+        assert!(buf.len() <= 65);
+        let err = ipc_line_too_long_error(&buf, 3, 64);
+        assert_eq!(err.code, ErrorCode::InternalError);
+        assert!(err.message.contains("line 3"));
+        assert!(err.message.contains("payload:"));
+
+        let bad_utf8 = b"prefix\xff\xfe\n";
+        let utf8_err = parse_worker_message_bytes(bad_utf8, 2).unwrap_err();
+        assert_eq!(utf8_err.code, ErrorCode::InternalError);
+        assert!(utf8_err.message.contains("line 2"));
+        assert!(utf8_err.message.contains("payload: prefix"));
     }
 
     #[test]

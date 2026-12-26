@@ -100,6 +100,7 @@ fn mac_capture_context() -> Option<&'static Arc<MacCaptureContext>> {
 pub struct ShutdownCoordinator {
     pub shutdown_requested: AtomicBool,
     pub closed_tabs: AtomicUsize,
+    pub external_begin_frame: AtomicBool,
     pub pump_signal: Arc<PumpSignal>,
 }
 
@@ -108,8 +109,17 @@ impl ShutdownCoordinator {
         Arc::new(Self {
             shutdown_requested: AtomicBool::new(false),
             closed_tabs: AtomicUsize::new(0),
+            external_begin_frame: AtomicBool::new(true),
             pump_signal,
         })
+    }
+
+    pub fn set_external_begin_frame(&self, enabled: bool) {
+        self.external_begin_frame.store(enabled, Ordering::Release);
+    }
+
+    pub fn external_begin_frame(&self) -> bool {
+        self.external_begin_frame.load(Ordering::Acquire)
     }
 
     pub fn request_shutdown(&self) {
@@ -128,6 +138,18 @@ impl ShutdownCoordinator {
 
     pub fn closed_count(&self) -> usize {
         self.closed_tabs.load(Ordering::SeqCst)
+    }
+}
+
+/// Resolves `(invalidate_view, send_external_begin_frame)` for paint-related stepper actions
+/// under either `BeginFrameMode::External`/`Auto` (`external_begin_frame == true`) or
+/// `BeginFrameMode::Raf` (`external_begin_frame == false`).
+pub fn resolve_paint_dispatch(action: &StepperAction, external_begin_frame: bool) -> (bool, bool) {
+    match action {
+        StepperAction::CommitBeginFrame => (false, external_begin_frame),
+        StepperAction::TriggerPaint => (!external_begin_frame, external_begin_frame),
+        StepperAction::FallbackInvalidate => (true, external_begin_frame),
+        _ => (false, false),
     }
 }
 
@@ -157,22 +179,18 @@ pub fn dispatch_action(
                 main_frame.execute_java_script(Some(&code), Some(&url), 0);
             }
         }
-        StepperAction::CommitBeginFrame => {
+        StepperAction::CommitBeginFrame
+        | StepperAction::TriggerPaint
+        | StepperAction::FallbackInvalidate => {
             if let Some(host) = browser.and_then(|b| b.host()) {
-                host.send_external_begin_frame();
-            }
-        }
-        StepperAction::TriggerPaint => {
-            if let Some(host) = browser.and_then(|b| b.host()) {
-                host.send_external_begin_frame();
-            }
-        }
-        StepperAction::FallbackInvalidate => {
-            if let Some(host) = browser.and_then(|b| b.host()) {
-                // Re-assert view damage before the external BeginFrame; a paint consumed while
-                // still Seeking leaves no pending damage for a bare BeginFrame to flush.
-                host.invalidate(PaintElementType::VIEW);
-                host.send_external_begin_frame();
+                let (invalidate_view, send_external) =
+                    resolve_paint_dispatch(&action, coordinator.external_begin_frame());
+                if invalidate_view {
+                    host.invalidate(PaintElementType::VIEW);
+                }
+                if send_external {
+                    host.send_external_begin_frame();
+                }
             }
         }
         StepperAction::FinishAndClose | StepperAction::AbortAll => {
@@ -484,5 +502,47 @@ wrap_resource_request_handler! {
             }
             ReturnValue::CONTINUE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn begin_frame_mode_dispatch_respects_external_and_raf_modes() {
+        // External / Auto mode: drives Chromium via SendExternalBeginFrame (and invalidates first
+        // on FallbackInvalidate).
+        assert_eq!(
+            resolve_paint_dispatch(&StepperAction::CommitBeginFrame, true),
+            (false, true)
+        );
+        assert_eq!(
+            resolve_paint_dispatch(&StepperAction::TriggerPaint, true),
+            (false, true)
+        );
+        assert_eq!(
+            resolve_paint_dispatch(&StepperAction::FallbackInvalidate, true),
+            (true, true)
+        );
+
+        // Raf mode (`external_begin_frame_enabled = 0`): never calls send_external_begin_frame,
+        // relying on Chromium's internal scheduler + view invalidation to trigger OnPaint.
+        assert_eq!(
+            resolve_paint_dispatch(&StepperAction::CommitBeginFrame, false),
+            (false, false)
+        );
+        assert_eq!(
+            resolve_paint_dispatch(&StepperAction::TriggerPaint, false),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_paint_dispatch(&StepperAction::FallbackInvalidate, false),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_paint_dispatch(&StepperAction::None, false),
+            (false, false)
+        );
     }
 }

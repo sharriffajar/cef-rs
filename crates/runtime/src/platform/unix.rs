@@ -230,9 +230,20 @@ pub mod ipc {
             .unwrap_or(MIN_TEMP_FD)
             .max(MIN_TEMP_FD);
 
+        let stderr_is_target = mappings.iter().any(|&(_, t)| t == libc::STDERR_FILENO);
+        let stderr_is_ipc_fd = mappings.iter().any(|&(src, _)| src == libc::STDERR_FILENO)
+            || close_fds.contains(&libc::STDERR_FILENO);
+        let stdout_is_target = mappings.iter().any(|&(_, t)| t == libc::STDOUT_FILENO);
+        let stdout_is_ipc_fd = mappings.iter().any(|&(src, _)| src == libc::STDOUT_FILENO)
+            || close_fds.contains(&libc::STDOUT_FILENO);
+
         let mut protected: Vec<i32> = Vec::with_capacity(mappings.len() + 2);
-        protected.push(libc::STDOUT_FILENO);
-        protected.push(libc::STDERR_FILENO);
+        if !stderr_is_ipc_fd || !stdout_is_ipc_fd || stdout_is_target {
+            protected.push(libc::STDOUT_FILENO);
+        }
+        if !stderr_is_ipc_fd || stderr_is_target {
+            protected.push(libc::STDERR_FILENO);
+        }
         for &(_, target) in mappings {
             protected.push(target);
         }
@@ -242,7 +253,9 @@ pub mod ipc {
 
         for (slot, &(src, _target)) in mappings.iter().enumerate() {
             let collides = src != _target
-                && (src == libc::STDOUT_FILENO || mappings.iter().any(|&(_, t)| t == src));
+                && (src == libc::STDOUT_FILENO
+                    || src == libc::STDERR_FILENO
+                    || mappings.iter().any(|&(_, t)| t == src));
             if collides {
                 ops.push(MultiFdOp::StageToTemp {
                     slot,
@@ -269,10 +282,14 @@ pub mod ipc {
             }
         }
 
-        ops.push(MultiFdOp::Dup2 {
-            from: libc::STDERR_FILENO,
-            to: libc::STDOUT_FILENO,
-        });
+        // Only redirect stdout to stderr when fd 2 is actually stderr, never when fd 2 was
+        // handed out by the kernel as an IPC pipe/memfd source (e.g. parent closed stderr).
+        if !stderr_is_ipc_fd {
+            ops.push(MultiFdOp::Dup2 {
+                from: libc::STDERR_FILENO,
+                to: libc::STDOUT_FILENO,
+            });
+        }
 
         let mut closed: Vec<i32> = Vec::with_capacity(mappings.len() + close_fds.len());
         for &(src, _) in mappings {
@@ -495,13 +512,18 @@ pub mod process {
         });
     }
 
-    /// Drains exited grandchildren on Linux without blocking.
-    pub fn reap_zombies_nonblocking() {
+    /// Drains exited descendants in a specific worker process group on Linux without blocking.
+    /// Avoids global `waitpid(-1, WNOHANG)` so unrelated direct children keep their exit status.
+    pub fn reap_process_group_nonblocking(pgid: i32) {
         #[cfg(target_os = "linux")]
-        unsafe {
-            let mut status: libc::c_int = 0;
-            while libc::waitpid(-1, &mut status, libc::WNOHANG) > 0 {}
+        if pgid > 1 {
+            unsafe {
+                let mut status: libc::c_int = 0;
+                while libc::waitpid(-pgid, &mut status, libc::WNOHANG) > 0 {}
+            }
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = pgid;
     }
 
     /// Called inside `pre_exec`: new process group, Linux parent-death signal, and parent-pid race check.

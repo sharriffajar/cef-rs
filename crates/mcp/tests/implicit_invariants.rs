@@ -342,11 +342,10 @@ fn i38_terminal_job_retention_is_bounded_fifo() {
     });
 }
 
-/// S-02 confirmed counterexample: a timed-out `run_preview` sends SIGTERM once and immediately
-/// releases its capacity slot / forgets the cancel handle, with no SIGKILL escalation or join.
-/// A preview worker that ignores SIGTERM remains alive after `FrameTimeout` is returned.
+/// S-02 regression test: a timed-out `run_preview` cancels the worker, escalates SIGTERM to
+/// SIGKILL, and awaits full cleanup before releasing its capacity slot and returning
+/// `FrameTimeout`.
 #[test]
-#[ignore = "known counterexample S-02: preview timeout leaks a SIGTERM-ignoring worker and capacity"]
 fn known_counterexample_s02_preview_timeout_leaks_worker_and_capacity() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempdir().unwrap();
@@ -384,5 +383,48 @@ fn known_counterexample_s02_preview_timeout_leaks_worker_and_capacity() {
             !alive,
             "timed-out preview worker pid {pid} is still alive after FrameTimeout returned"
         );
+    });
+}
+
+/// I-38/I-40: `shutdown_all` cancels active preview workers and waits for cleanup before returning.
+#[test]
+fn i38_shutdown_all_cancels_and_reaps_active_preview() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tempdir().unwrap();
+    let bin = root.path().join("bin");
+    let cef_dir = make_cef_dir(root.path());
+    let pid_file = root.path().join("preview-shutdown.pid");
+    write_script(
+        &bin,
+        "cef-rs-worker",
+        &format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+            pid_file.display()
+        ),
+    );
+    let _guard = install_fake_path(&bin);
+    let rt = new_runtime();
+    rt.block_on(async {
+        let manager = JobManager::new(runtime_ctx(cef_dir), 1);
+        let mgr_task = manager.clone();
+        let output = root.path().join("frame_0.png");
+        let preview_handle =
+            tokio::spawn(async move { mgr_task.run_preview(preview_job(output, 10_000)).await });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !pid_file.exists() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let pid: u32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        manager.shutdown_all().await;
+        assert!(
+            !pid_alive(pid),
+            "preview worker pid {pid} survived shutdown_all"
+        );
+        let err = preview_handle.await.unwrap().unwrap_err();
+        assert_eq!(err.code, ErrorCode::JobCancelled);
     });
 }

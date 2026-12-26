@@ -641,8 +641,8 @@ impl WinD3D11CaptureBackend {
     }
 
     pub fn signal_token(&self, slot: usize) -> Option<u32> {
+        wait_fence(&self.gpu, slot, Duration::from_secs(2))?;
         let gpu = self.gpu.lock().unwrap();
-        wait_fence(&gpu, slot, Duration::from_secs(2))?;
         let mapped = map_read(&gpu, &gpu.slots[slot].sentinel_staging).ok()?;
         let pixel = unsafe { *(mapped.pData as *const [u8; 4]) };
         unsafe { gpu.context.Unmap(&gpu.slots[slot].sentinel_staging, 0) };
@@ -664,23 +664,29 @@ fn map_read(gpu: &GpuState, texture: &ID3D11Texture2D) -> RenderResult<D3D11_MAP
     Ok(mapped)
 }
 
-fn wait_fence(gpu: &GpuState, slot: usize, timeout: Duration) -> Option<()> {
-    if slot >= gpu.slots.len() {
-        return None;
-    }
-    let fence = &gpu.slots[slot].fence;
+/// Polls the D3D11 event query while releasing `gpu` between 1ms sleeps so the CEF UI thread's
+/// `submit_accelerated_paint` can enqueue subsequent frames into the 3-slot staging ring without
+/// stalling behind readback completion.
+fn wait_fence(gpu: &Arc<Mutex<GpuState>>, slot: usize, timeout: Duration) -> Option<()> {
     let deadline = Instant::now() + timeout;
     let mut data: u64 = 0;
     loop {
-        let ok = unsafe {
-            gpu.context.GetData(
-                fence,
-                Some(&mut data as *mut u64 as *mut c_void),
-                size_of::<u64>() as u32,
-                0,
-            )
-        }
-        .is_ok();
+        let ok = {
+            let guard = gpu.lock().unwrap();
+            if slot >= guard.slots.len() {
+                return None;
+            }
+            let fence = &guard.slots[slot].fence;
+            unsafe {
+                guard.context.GetData(
+                    fence,
+                    Some(&mut data as *mut u64 as *mut c_void),
+                    size_of::<u64>() as u32,
+                    0,
+                )
+            }
+            .is_ok()
+        };
         if ok {
             return Some(());
         }
@@ -698,23 +704,21 @@ fn process_readback(
     req: ReadbackRequest,
     transparent: bool,
 ) {
-    let token = {
+    let token = wait_fence(gpu, req.staging_slot, Duration::from_secs(5)).and_then(|()| {
         let gpu_guard = gpu.lock().unwrap();
-        wait_fence(&gpu_guard, req.staging_slot, Duration::from_secs(5)).and_then(|()| {
-            let mapped = map_read(
-                &gpu_guard,
-                &gpu_guard.slots[req.staging_slot].sentinel_staging,
-            )
-            .ok()?;
-            let pixel = unsafe { *(mapped.pData as *const [u8; 4]) };
-            unsafe {
-                gpu_guard
-                    .context
-                    .Unmap(&gpu_guard.slots[req.staging_slot].sentinel_staging, 0)
-            };
-            decode_dxgi_sentinel_bgra(pixel)
-        })
-    };
+        let mapped = map_read(
+            &gpu_guard,
+            &gpu_guard.slots[req.staging_slot].sentinel_staging,
+        )
+        .ok()?;
+        let pixel = unsafe { *(mapped.pData as *const [u8; 4]) };
+        unsafe {
+            gpu_guard
+                .context
+                .Unmap(&gpu_guard.slots[req.staging_slot].sentinel_staging, 0)
+        };
+        decode_dxgi_sentinel_bgra(pixel)
+    });
     let mut copied = false;
     let ok = finalize_capture_slot(
         &mut ring.lock().unwrap(),

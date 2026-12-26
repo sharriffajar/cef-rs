@@ -1,10 +1,11 @@
 use crate::job_manager::JobManager;
 use base64::Engine;
 use cef_rs_core::{
-    default_workers, EncoderPreset, EncodingConfig, ErrorCode, JobStatus, PreviewJob,
-    RenderBackend, RenderJob, StructuredError,
+    default_workers, expand_preview_paths, AlphaCodec, AlphaMode, BeginFrameMode, CaptureConfig,
+    CaptureMode, EncoderPreset, EncodingConfig, ErrorCode, JobStatus, PreviewJob, RenderBackend,
+    RenderJob, StructuredError,
 };
-use cef_rs_runtime::{run_doctor, DoctorReport};
+use cef_rs_runtime::{resolve_capture_config, run_doctor, DoctorReport};
 use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,11 @@ pub struct RenderFrameParams {
     pub overwrite: Option<bool>,
     pub no_bridge: Option<bool>,
     pub return_base64: Option<bool>,
+    pub capture_mode: Option<String>,
+    pub begin_frame_mode: Option<String>,
+    pub transparent: Option<bool>,
+    pub alpha_codec: Option<String>,
+    pub alpha_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -52,6 +58,11 @@ pub struct StartRenderJobParams {
     pub preset: Option<String>,
     pub frame_timeout_ms: Option<u64>,
     pub overwrite: Option<bool>,
+    pub capture_mode: Option<String>,
+    pub begin_frame_mode: Option<String>,
+    pub transparent: Option<bool>,
+    pub alpha_codec: Option<String>,
+    pub alpha_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -98,6 +109,33 @@ fn parse_opt<T: FromStr<Err = String> + Default>(
         }),
         None => Ok(T::default()),
     }
+}
+
+fn resolve_mcp_capture_config(
+    capture_mode: Option<&str>,
+    begin_frame_mode: Option<&str>,
+    transparent: Option<bool>,
+    alpha_codec: Option<&str>,
+    alpha_mode: Option<&str>,
+    output_path: &std::path::Path,
+) -> Result<CaptureConfig, CallToolResult> {
+    let capture_mode = parse_opt::<CaptureMode>(capture_mode, "Use auto, gpu, or cpu.")?;
+    let begin_frame_mode =
+        parse_opt::<BeginFrameMode>(begin_frame_mode, "Use auto, external, or raf.")?;
+    let alpha_codec = parse_opt::<AlphaCodec>(
+        alpha_codec,
+        "Use auto, vp9, prores4444, ffv1, raw-rgba, or png.",
+    )?;
+    let alpha_mode = parse_opt::<AlphaMode>(alpha_mode, "Use straight or premultiplied.")?;
+    resolve_capture_config(
+        capture_mode,
+        begin_frame_mode,
+        transparent.unwrap_or(false),
+        alpha_codec,
+        alpha_mode,
+        output_path,
+    )
+    .map_err(|err| error_tool_result(&err))
 }
 
 const DOCTOR_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -242,6 +280,19 @@ pub async fn handle_render_frame(
         Ok(b) => b,
         Err(res) => return res,
     };
+    let expanded_preview = expand_preview_paths(&params.output_path, &params.frames);
+    let capture_target = expanded_preview.first().unwrap_or(&params.output_path);
+    let capture = match resolve_mcp_capture_config(
+        params.capture_mode.as_deref(),
+        params.begin_frame_mode.as_deref(),
+        params.transparent,
+        params.alpha_codec.as_deref(),
+        params.alpha_mode.as_deref(),
+        capture_target,
+    ) {
+        Ok(c) => c,
+        Err(res) => return res,
+    };
 
     let job = PreviewJob {
         url: params.url,
@@ -257,7 +308,7 @@ pub async fn handle_render_frame(
         no_bridge: params.no_bridge.unwrap_or(false),
     };
 
-    match manager.run_preview(job).await {
+    match manager.run_preview_with_capture(job, capture).await {
         Ok(result) => {
             let mut contents = Vec::with_capacity(if return_base64 { 2 } else { 1 });
             contents.push(ContentBlock::text(
@@ -267,6 +318,13 @@ pub async fn handle_render_frame(
                 if let Some(bytes) = result
                     .output_paths
                     .first()
+                    .and_then(|p| {
+                        manager
+                            .runtime_context()
+                            .policy
+                            .validate_output_path(p)
+                            .ok()
+                    })
                     .and_then(|p| std::fs::read(p).ok())
                 {
                     contents.push(ContentBlock::image(
@@ -299,6 +357,17 @@ pub async fn handle_start_render_job(
         Ok(p) => p,
         Err(res) => return res,
     };
+    let capture = match resolve_mcp_capture_config(
+        params.capture_mode.as_deref(),
+        params.begin_frame_mode.as_deref(),
+        params.transparent,
+        params.alpha_codec.as_deref(),
+        params.alpha_mode.as_deref(),
+        &params.output_path,
+    ) {
+        Ok(c) => c,
+        Err(res) => return res,
+    };
 
     let job = RenderJob {
         url: params.url,
@@ -318,7 +387,7 @@ pub async fn handle_start_render_job(
         overwrite: params.overwrite.unwrap_or(false),
     };
 
-    match manager.start_render_job(job).await {
+    match manager.start_render_job_with_capture(job, capture).await {
         Ok(s) => json_tool_result(&StartJobResponse {
             job_id: s.job_id,
             status: s.status,
@@ -408,5 +477,78 @@ mod tests {
         let a = doctor_cache_key(Some(PathBuf::from("/x")));
         let b = doctor_cache_key(Some(PathBuf::from("/y")));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn mcp_capture_params_resolve_and_reject_transparent_mp4() {
+        let legacy_render: StartRenderJobParams = serde_json::from_value(json!({
+            "url": "http://127.0.0.1:3000/scene",
+            "width": 640,
+            "height": 360,
+            "fps": 30,
+            "total_frames": 10,
+            "output_path": "/tmp/out.mp4"
+        }))
+        .unwrap();
+        let cfg = resolve_mcp_capture_config(
+            legacy_render.capture_mode.as_deref(),
+            legacy_render.begin_frame_mode.as_deref(),
+            legacy_render.transparent,
+            legacy_render.alpha_codec.as_deref(),
+            legacy_render.alpha_mode.as_deref(),
+            &legacy_render.output_path,
+        )
+        .unwrap();
+        assert_eq!(cfg, CaptureConfig::default());
+
+        let transparent_webm: StartRenderJobParams = serde_json::from_value(json!({
+            "url": "http://127.0.0.1:3000/scene",
+            "width": 640,
+            "height": 360,
+            "fps": 30,
+            "total_frames": 10,
+            "output_path": "/tmp/out.webm",
+            "capture_mode": "cpu",
+            "begin_frame_mode": "raf",
+            "transparent": true,
+            "alpha_mode": "premultiplied"
+        }))
+        .unwrap();
+        let cfg = resolve_mcp_capture_config(
+            transparent_webm.capture_mode.as_deref(),
+            transparent_webm.begin_frame_mode.as_deref(),
+            transparent_webm.transparent,
+            transparent_webm.alpha_codec.as_deref(),
+            transparent_webm.alpha_mode.as_deref(),
+            &transparent_webm.output_path,
+        )
+        .unwrap();
+        assert_eq!(cfg.capture_mode, CaptureMode::Cpu);
+        assert_eq!(cfg.begin_frame_mode, BeginFrameMode::Raf);
+        assert!(cfg.transparent);
+        assert_eq!(cfg.alpha_codec, AlphaCodec::Vp9);
+        assert_eq!(cfg.alpha_mode, AlphaMode::Premultiplied);
+
+        let err_res = resolve_mcp_capture_config(
+            None,
+            None,
+            Some(true),
+            None,
+            None,
+            std::path::Path::new("/tmp/out.mp4"),
+        )
+        .unwrap_err();
+        assert_eq!(err_res.is_error, Some(true));
+
+        let bad_mode = resolve_mcp_capture_config(
+            Some("bogus"),
+            None,
+            None,
+            None,
+            None,
+            std::path::Path::new("/tmp/out.png"),
+        )
+        .unwrap_err();
+        assert_eq!(bad_mode.is_error, Some(true));
     }
 }
