@@ -19,8 +19,8 @@ use cef::{
 };
 use cef_rs_core::{
     cef_amd_guard_fallback_caps, cef_amd_shared_texture_guard_reason, expand_preview_paths,
-    planned_pixel_format_for_job, ActiveCaptureCaps, ErrorCode, FrameSink, StructuredError,
-    WorkerCommand, WorkerMessage, WORKER_PROTOCOL_VERSION,
+    planned_pixel_format_for_job, ActiveCaptureCaps, BeginFrameMode, ErrorCode, FrameSink,
+    StructuredError, WorkerCommand, WorkerMessage, WORKER_PROTOCOL_VERSION,
 };
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use cef_rs_core::{CaptureMode, PixelFormat};
@@ -36,12 +36,13 @@ use client::{install_win_capture_context, WinCaptureContext};
 use flags::{WorkerArgs, WorkerMode};
 use shm::WorkerShm;
 use std::collections::{HashMap, VecDeque};
-use std::io::BufRead;
+use std::io::{BufRead, ErrorKind, Read};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use stepper::{BackgroundEncoder, FrameStepper, ProgressWriter, PumpSignal};
 
 const TEARDOWN_FALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CMD_LINE_BYTES: usize = 1024 * 1024;
 /// Upper bound for one wait on a CEF-scheduled message pump deadline. `PumpSignal::schedule_work`
 /// already clamps CEF delays to 4ms; this guard keeps the pump responsive if that ever changes.
 const PUMP_SCHEDULED_MAX_WAIT: Duration = Duration::from_millis(4);
@@ -84,17 +85,66 @@ fn spawn_cmd_reader(
     progress: Arc<Mutex<ProgressWriter>>,
 ) {
     std::thread::spawn(move || {
-        let mut line = String::new();
+        let mut line = Vec::with_capacity(256);
+        let limit = MAX_CMD_LINE_BYTES + 1;
         loop {
             line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => {
-                    cmd_queue.lock().unwrap().push_back(WorkerCommand::Shutdown);
-                    pump_signal.schedule_work(0);
-                    break;
+            let exceeded = loop {
+                let remaining = limit.saturating_sub(line.len());
+                if remaining == 0 {
+                    break true;
                 }
-                Ok(_) => {
-                    let trimmed = line.trim();
+                match reader
+                    .by_ref()
+                    .take(remaining as u64)
+                    .read_until(b'\n', &mut line)
+                {
+                    Ok(0) => break false,
+                    Ok(_) => {
+                        if line.ends_with(b"\n") {
+                            break line.len() > MAX_CMD_LINE_BYTES;
+                        }
+                        if line.len() > MAX_CMD_LINE_BYTES {
+                            break true;
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        cmd_queue.lock().unwrap().push_back(WorkerCommand::Shutdown);
+                        pump_signal.schedule_work(0);
+                        return;
+                    }
+                }
+            };
+            if exceeded {
+                let preview: String = String::from_utf8_lossy(&line[..line.len().min(640)])
+                    .trim()
+                    .chars()
+                    .take(160)
+                    .collect();
+                progress
+                    .lock()
+                    .unwrap()
+                    .send(&WorkerMessage::Error(StructuredError::new(
+                        ErrorCode::InternalError,
+                        format!(
+                            "Worker command exceeded maximum length of {MAX_CMD_LINE_BYTES} bytes (payload: {preview})"
+                        ),
+                        "Ensure cef-rs-renderer and cef-rs-worker are built from the same revision.",
+                        false,
+                    )));
+                cmd_queue.lock().unwrap().push_back(WorkerCommand::Shutdown);
+                pump_signal.schedule_work(0);
+                break;
+            }
+            if line.is_empty() {
+                cmd_queue.lock().unwrap().push_back(WorkerCommand::Shutdown);
+                pump_signal.schedule_work(0);
+                break;
+            }
+            match std::str::from_utf8(&line) {
+                Ok(text) => {
+                    let trimmed = text.trim();
                     if !trimmed.is_empty() {
                         match serde_json::from_str::<WorkerCommand>(trimmed) {
                             Ok(cmd) => {
@@ -122,7 +172,20 @@ fn spawn_cmd_reader(
                         }
                     }
                 }
-                Err(_) => {
+                Err(err) => {
+                    let preview: String = String::from_utf8_lossy(&line)
+                        .trim()
+                        .chars()
+                        .take(160)
+                        .collect();
+                    progress.lock().unwrap().send(&WorkerMessage::Error(
+                        StructuredError::new(
+                            ErrorCode::InternalError,
+                            format!("Malformed worker command: invalid UTF-8 ({err}) (payload: {preview})"),
+                            "Ensure cef-rs-renderer and cef-rs-worker are built from the same revision.",
+                            false,
+                        ),
+                    ));
                     cmd_queue.lock().unwrap().push_back(WorkerCommand::Shutdown);
                     pump_signal.schedule_work(0);
                     break;
@@ -222,6 +285,8 @@ fn main() {
 
     let pump_signal = PumpSignal::new();
     let coordinator = ShutdownCoordinator::new(Arc::clone(&pump_signal));
+    let begin_frame_active = capture.begin_frame_mode != BeginFrameMode::Raf;
+    coordinator.set_external_begin_frame(begin_frame_active);
     let tab_count = args.effective_tabs();
 
     let planned_pix_fmt = planned_pixel_format_for_job(
@@ -366,7 +431,7 @@ fn main() {
                     backend: "win-d3d11".to_string(),
                     pix_fmt,
                     frame_bytes: pix_fmt.frame_bytes(args.width, args.height).unwrap_or(0),
-                    begin_frame_active: true,
+                    begin_frame_active,
                     fallback_reason: None,
                 });
             }
@@ -380,7 +445,7 @@ fn main() {
                         frame_bytes: (args.width as usize)
                             .saturating_mul(args.height as usize)
                             .saturating_mul(4),
-                        begin_frame_active: true,
+                        begin_frame_active,
                         fallback_reason: Some(err.message),
                     });
                 }
@@ -414,7 +479,7 @@ fn main() {
                     backend: "linux-dmabuf".to_string(),
                     pix_fmt,
                     frame_bytes: pix_fmt.frame_bytes(args.width, args.height).unwrap_or(0),
-                    begin_frame_active: true,
+                    begin_frame_active,
                     fallback_reason: None,
                 });
             }
@@ -428,7 +493,7 @@ fn main() {
                         frame_bytes: (args.width as usize)
                             .saturating_mul(args.height as usize)
                             .saturating_mul(4),
-                        begin_frame_active: true,
+                        begin_frame_active,
                         fallback_reason: Some(err.message),
                     });
                 }
@@ -462,7 +527,7 @@ fn main() {
                     backend: "mac-iosurface".to_string(),
                     pix_fmt,
                     frame_bytes: pix_fmt.frame_bytes(args.width, args.height).unwrap_or(0),
-                    begin_frame_active: true,
+                    begin_frame_active,
                     fallback_reason: None,
                 });
             }
@@ -476,7 +541,7 @@ fn main() {
                         frame_bytes: (args.width as usize)
                             .saturating_mul(args.height as usize)
                             .saturating_mul(4),
-                        begin_frame_active: true,
+                        begin_frame_active,
                         fallback_reason: Some(err.message),
                     });
                 }
@@ -486,12 +551,13 @@ fn main() {
 
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     if args.mode == WorkerMode::Render && args.backend.is_gpu() && accelerated_caps.is_none() {
-        if let Some(caps) = cef_amd_guard_fallback_caps(
+        if let Some(mut caps) = cef_amd_guard_fallback_caps(
             args.width,
             args.height,
             cef_major,
             cef_rs_encoder::detect_gpu_vendor_strings(),
         ) {
+            caps.begin_frame_active = begin_frame_active;
             if let Some(reason) = &caps.fallback_reason {
                 eprintln!("[cef-rs] {reason}");
             }
@@ -576,7 +642,7 @@ fn main() {
     }
 
     let shared_texture_enabled = accelerated_context_present as i32;
-    let external_begin_frame_enabled = 1;
+    let external_begin_frame_enabled = i32::from(begin_frame_active);
     let windowless_frame_rate: std::os::raw::c_int = 60;
     let viewport_height = args.height
         + match args.bridge_mode {
@@ -687,7 +753,7 @@ fn main() {
             frame_bytes: planned_pix_fmt
                 .frame_bytes(args.width, args.height)
                 .unwrap_or(0),
-            begin_frame_active: true,
+            begin_frame_active,
             fallback_reason: capture.fallback_reason(),
         };
         if let Some(accel_caps) = accelerated_caps {
@@ -797,30 +863,35 @@ fn main() {
         }
     }
 
-    // Finish preview writes after the browser teardown loop so the background PNG writer
-    // overlaps CEF close work. `finish()` still drains every completed write before `Completed`.
-    if args.mode == WorkerMode::Preview && close_initiated {
-        for stepper in steppers.values() {
-            let _ = stepper.lock().unwrap().finalize_preview_encoder();
-        }
-    }
-
     // Guardrail #5: Drop all Browser/Client handles strictly BEFORE cef::shutdown().
+    // Background PNG encoding overlaps browser teardown and cef::shutdown(), and `Completed` is
+    // emitted immediately before `std::process::exit` so the parent never waits on CEF shutdown
+    // after receiving `Completed`.
     drop(browsers);
     drop(clients);
     shutdown();
+
+    if args.mode == WorkerMode::Preview && close_initiated {
+        for tab_id in 0..tab_count {
+            if let Some(stepper) = steppers.get(&tab_id) {
+                let _ = stepper.lock().unwrap().finalize_preview_encoder();
+            }
+        }
+    }
 
     let exit_code = init_failed
         .as_ref()
         .map(|e| e.exit_code as i32)
         .or_else(|| {
-            steppers.values().find_map(|s| {
-                s.lock()
-                    .unwrap()
-                    .fatal_error
-                    .as_ref()
-                    .map(|e| e.exit_code as i32)
-            })
+            (0..tab_count)
+                .filter_map(|tab_id| steppers.get(&tab_id))
+                .find_map(|s| {
+                    s.lock()
+                        .unwrap()
+                        .fatal_error
+                        .as_ref()
+                        .map(|e| e.code.exit_code() as i32)
+                })
         })
         .unwrap_or(0);
     // Flush the progress/IPC writer and shut down the Windows TCP socket cleanly (FIN, not RST)

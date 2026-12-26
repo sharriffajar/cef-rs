@@ -1,9 +1,10 @@
 use cef_rs_core::{
-    ErrorCode, JobState, JobStatus, PreviewJob, ProgressEvent, RenderJob, RenderResult,
-    StructuredError,
+    CaptureConfig, ErrorCode, JobState, JobStatus, PreviewJob, ProgressEvent, RenderJob,
+    RenderResult, StructuredError,
 };
 use cef_rs_runtime::{
-    run_preview_job, run_render_job, CancellationHandle, PreviewResult, RuntimeContext,
+    run_preview_job_with_capture, run_render_job_with_capture, CancellationHandle, PreviewResult,
+    RuntimeContext,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -21,12 +22,18 @@ struct TrackedJob {
     handle: Option<JoinHandle<()>>,
 }
 
+struct ActivePreview {
+    cancel: Arc<CancellationHandle>,
+    done: tokio::sync::watch::Receiver<bool>,
+}
+
 struct ManagerInner {
     max_concurrent_jobs: usize,
     active_slots: usize,
     jobs: HashMap<String, TrackedJob>,
     terminal_fifo: VecDeque<String>,
-    active_preview_cancels: Vec<Arc<CancellationHandle>>,
+    next_preview_id: u64,
+    active_previews: HashMap<u64, ActivePreview>,
 }
 
 impl ManagerInner {
@@ -73,7 +80,8 @@ impl JobManager {
                 active_slots: 0,
                 jobs: HashMap::new(),
                 terminal_fifo: VecDeque::new(),
-                active_preview_cancels: Vec::new(),
+                next_preview_id: 0,
+                active_previews: HashMap::new(),
             })),
         }
     }
@@ -83,13 +91,32 @@ impl JobManager {
     }
 
     pub async fn run_preview(&self, job: PreviewJob) -> RenderResult<PreviewResult> {
+        self.run_preview_with_capture(job, CaptureConfig::default())
+            .await
+    }
+
+    pub async fn run_preview_with_capture(
+        &self,
+        job: PreviewJob,
+        capture: CaptureConfig,
+    ) -> RenderResult<PreviewResult> {
         job.validate(&self.ctx.policy)?;
         let cancel = CancellationHandle::new();
-        {
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        let preview_id = {
             let mut g = self.inner.lock().await;
             g.acquire_slot("Wait for the running job to finish, call cancel_render_job, or increase --max-concurrent-jobs.")?;
-            g.active_preview_cancels.push(Arc::clone(&cancel));
-        }
+            g.next_preview_id = g.next_preview_id.wrapping_add(1);
+            let id = g.next_preview_id;
+            g.active_previews.insert(
+                id,
+                ActivePreview {
+                    cancel: Arc::clone(&cancel),
+                    done: done_rx,
+                },
+            );
+            id
+        };
 
         let ctx = self.ctx.clone();
         let bound_ms = job
@@ -97,9 +124,10 @@ impl JobManager {
             .saturating_mul(job.frames.len() as u64)
             .saturating_add(15_000);
         let cancel_for_task = Arc::clone(&cancel);
-        let task =
-            tokio::task::spawn_blocking(move || run_preview_job(&ctx, &job, cancel_for_task));
-        let outcome = match tokio::time::timeout(Duration::from_millis(bound_ms), task).await {
+        let mut task = tokio::task::spawn_blocking(move || {
+            run_preview_job_with_capture(&ctx, &job, capture, cancel_for_task)
+        });
+        let outcome = match tokio::time::timeout(Duration::from_millis(bound_ms), &mut task).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(StructuredError::new(
                 ErrorCode::InternalError,
@@ -108,7 +136,16 @@ impl JobManager {
                 true,
             )),
             Err(_) => {
+                // Cancel the worker, wait briefly for graceful teardown, then escalate to SIGKILL
+                // and await full task completion before releasing the capacity slot.
                 cancel.cancel();
+                if tokio::time::timeout(Duration::from_millis(500), &mut task)
+                    .await
+                    .is_err()
+                {
+                    cancel.escalate_sigkill();
+                    let _ = task.await;
+                }
                 Err(StructuredError::new(
                     ErrorCode::FrameTimeout,
                     format!("render_frame exceeded hard tool timeout of {bound_ms}ms."),
@@ -120,12 +157,22 @@ impl JobManager {
 
         let mut g = self.inner.lock().await;
         g.active_slots = g.active_slots.saturating_sub(1);
-        g.active_preview_cancels
-            .retain(|c| !Arc::ptr_eq(c, &cancel));
+        g.active_previews.remove(&preview_id);
+        drop(g);
+        let _ = done_tx.send(true);
         outcome
     }
 
     pub async fn start_render_job(&self, job: RenderJob) -> RenderResult<JobStatus> {
+        self.start_render_job_with_capture(job, CaptureConfig::default())
+            .await
+    }
+
+    pub async fn start_render_job_with_capture(
+        &self,
+        job: RenderJob,
+        capture: CaptureConfig,
+    ) -> RenderResult<JobStatus> {
         let resolved_output = job.validate(&self.ctx.policy)?;
         let job_id = Uuid::new_v4().to_string();
         let cancel = CancellationHandle::new();
@@ -192,7 +239,7 @@ impl JobManager {
 
         let handle = tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
-                run_render_job(&ctx, &job, cancel_bg, Some(progress_cb))
+                run_render_job_with_capture(&ctx, &job, capture, cancel_bg, Some(progress_cb))
             })
             .await;
             let mut g = inner_ref.lock().await;
@@ -293,9 +340,15 @@ impl JobManager {
     }
 
     pub async fn shutdown_all(&self) {
-        let (cancels, handles) = {
+        let (cancels, handles, preview_dones) = {
             let mut g = self.inner.lock().await;
-            let mut cancels = g.active_preview_cancels.clone();
+            let mut cancels: Vec<Arc<CancellationHandle>> = g
+                .active_previews
+                .values()
+                .map(|p| Arc::clone(&p.cancel))
+                .collect();
+            let preview_dones: Vec<tokio::sync::watch::Receiver<bool>> =
+                g.active_previews.values().map(|p| p.done.clone()).collect();
             let mut handles = Vec::new();
             for tracked in g.jobs.values_mut() {
                 if !tracked.status.status.is_terminal() {
@@ -306,7 +359,7 @@ impl JobManager {
                     handles.push(h);
                 }
             }
-            (cancels, handles)
+            (cancels, handles, preview_dones)
         };
 
         for c in &cancels {
@@ -316,15 +369,19 @@ impl JobManager {
             for h in handles {
                 let _ = h.await;
             }
+            for mut rx in preview_dones {
+                let _ = rx.wait_for(|&done| done).await;
+            }
         };
-        if tokio::time::timeout(Duration::from_secs(3), wait_all)
+        tokio::pin!(wait_all);
+        if tokio::time::timeout(Duration::from_secs(3), &mut wait_all)
             .await
             .is_err()
         {
             for c in &cancels {
                 c.escalate_sigkill();
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut wait_all).await;
         }
     }
 }

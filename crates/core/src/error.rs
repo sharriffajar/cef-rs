@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::VecDeque;
 use std::fmt;
 
@@ -44,7 +44,7 @@ impl ErrorCode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StructuredError {
     pub code: ErrorCode,
     pub exit_code: u8,
@@ -53,6 +53,38 @@ pub struct StructuredError {
     pub retryable: bool,
     pub failed_frame: Option<u32>,
     pub js_console_errors: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for StructuredError {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawStructuredError {
+            code: ErrorCode,
+            #[serde(default)]
+            #[allow(dead_code)]
+            exit_code: Option<u8>,
+            message: String,
+            hint: String,
+            retryable: bool,
+            #[serde(default)]
+            failed_frame: Option<u32>,
+            #[serde(default)]
+            js_console_errors: Vec<String>,
+        }
+        let raw = RawStructuredError::deserialize(deserializer)?;
+        Ok(Self {
+            exit_code: raw.code.exit_code(),
+            code: raw.code,
+            message: raw.message,
+            hint: raw.hint,
+            retryable: raw.retryable,
+            failed_frame: raw.failed_frame,
+            js_console_errors: raw.js_console_errors,
+        })
+    }
 }
 
 impl StructuredError {

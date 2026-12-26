@@ -237,25 +237,37 @@ fn is_default_loopback_host(host: &str) -> bool {
 }
 
 /// Unconditionally blocks cloud metadata endpoints and all IPv4/IPv6 link-local addresses
-/// (including trailing-dot FQDNs, IPv4-mapped `::ffff:169.254.*`, and IPv4-compatible `::169.254.*`).
+/// (including trailing-dot FQDNs, IPv4-mapped `::ffff:169.254.*`, IPv4-compatible `::169.254.*`,
+/// Alibaba Cloud `100.100.100.200`, and AWS IMDSv2 IPv6 ULA `fd00:ec2::254`).
 fn is_blocked_metadata_host(host: &str) -> bool {
+    const ALIBABA_METADATA_V4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
+    const AWS_IMDS_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+
     let stripped = host
         .trim_matches(|c| c == '[' || c == ']')
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    if stripped == "metadata.google.internal" || stripped == "metadata.goog" {
+    if matches!(
+        stripped.as_str(),
+        "metadata.google.internal"
+            | "metadata.goog"
+            | "metadata.azure.com"
+            | "instance-data"
+            | "instance-data.ec2.internal"
+    ) {
         return true;
     }
+    let is_blocked_v4 = |v4: Ipv4Addr| v4.is_link_local() || v4 == ALIBABA_METADATA_V4;
     match stripped.parse::<IpAddr>() {
-        Ok(IpAddr::V4(v4)) => v4.is_link_local(),
+        Ok(IpAddr::V4(v4)) => is_blocked_v4(v4),
         Ok(IpAddr::V6(v6)) => {
             let is_v6_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
             #[allow(deprecated)]
-            let embedded_v4_link_local = v6
+            let embedded_v4_blocked = v6
                 .to_ipv4_mapped()
                 .or_else(|| v6.to_ipv4())
-                .is_some_and(|v4| v4.is_link_local());
-            is_v6_link_local || embedded_v4_link_local
+                .is_some_and(is_blocked_v4);
+            is_v6_link_local || v6 == AWS_IMDS_V6 || embedded_v4_blocked
         }
         Err(_) => false,
     }

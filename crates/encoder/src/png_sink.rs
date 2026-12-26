@@ -121,6 +121,18 @@ impl FrameSink for PngSink {
     }
 
     fn finish(self: Box<Self>) -> RenderResult<()> {
+        if self.written_files.len() != self.target_paths.len() {
+            return Err(StructuredError::new(
+                ErrorCode::EncoderFailed,
+                format!(
+                    "PngSink finished with {} of {} planned target paths written.",
+                    self.written_files.len(),
+                    self.target_paths.len()
+                ),
+                "Ensure every requested preview frame is written before finishing.",
+                false,
+            ));
+        }
         Ok(())
     }
 

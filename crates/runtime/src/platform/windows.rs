@@ -286,7 +286,7 @@ pub mod process {
     };
 
     pub fn ensure_child_subreaper() {}
-    pub fn reap_zombies_nonblocking() {}
+    pub fn reap_process_group_nonblocking(_pgid: i32) {}
 
     pub unsafe fn configure_child_pre_exec(_parent_pid: u32) {}
 

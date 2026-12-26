@@ -187,6 +187,122 @@ fn proof_plan_child_fd_ops_multi_exhaustive_3fd_collisions() {
     );
 }
 
+/// Exhaustive S-13 proof: verifies `plan_child_fd_ops_multi` across collisions where `fd 2`
+/// (`STDERR_FILENO`) is reused as one of the IPC descriptors (for example when the parent closed
+/// stderr before calling `pipe()`), proving stdout/stderr never alias an IPC pipe and every target
+/// fd holds the exact descriptor with zero leaks.
+#[test]
+fn proof_plan_child_fd_ops_multi_handles_fd2_collisions() {
+    let domain = [0i32, 1, 2, 3, 4, 5, 6];
+    let mut verified_states = 0usize;
+
+    for &prog_r in &domain {
+        for &prog_w in &domain {
+            if prog_w == prog_r {
+                continue;
+            }
+            for &cmd_r in &domain {
+                if cmd_r == prog_r || cmd_r == prog_w {
+                    continue;
+                }
+                for &cmd_w in &domain {
+                    if cmd_w == prog_r || cmd_w == prog_w || cmd_w == cmd_r {
+                        continue;
+                    }
+                    for &shm in &domain {
+                        if shm == prog_r || shm == prog_w || shm == cmd_r || shm == cmd_w {
+                            continue;
+                        }
+                        if ![prog_r, prog_w, cmd_r, cmd_w, shm].contains(&libc::STDERR_FILENO) {
+                            continue;
+                        }
+
+                        let mut table: HashMap<i32, (FdTarget, bool)> = HashMap::new();
+                        table.insert(libc::STDIN_FILENO, (FdTarget::Stdin, false));
+                        table.insert(libc::STDOUT_FILENO, (FdTarget::Stdout, false));
+                        table.insert(libc::STDERR_FILENO, (FdTarget::Stderr, false));
+                        for target in [PROGRESS_TARGET_FD, CMD_TARGET_FD, SHM_TARGET_FD, 6] {
+                            table
+                                .entry(target)
+                                .or_insert((FdTarget::Other(target), true));
+                        }
+                        table.insert(prog_r, (FdTarget::ProgRead, true));
+                        table.insert(prog_w, (FdTarget::ProgWrite, false));
+                        table.insert(cmd_r, (FdTarget::CmdRead, false));
+                        table.insert(cmd_w, (FdTarget::CmdWrite, true));
+                        table.insert(shm, (FdTarget::Shm, true));
+
+                        let mappings = [
+                            (prog_w, PROGRESS_TARGET_FD),
+                            (cmd_r, CMD_TARGET_FD),
+                            (shm, SHM_TARGET_FD),
+                        ];
+                        let close_fds = [prog_r, cmd_w];
+                        let ops = plan_child_fd_ops_multi(&mappings, &close_fds);
+                        let ctx = format!(
+                            "fd2 pr={prog_r}, pw={prog_w}, cr={cmd_r}, cw={cmd_w}, shm={shm}"
+                        );
+                        simulate_ops(&mut table, &ops, &ctx);
+
+                        assert_eq!(
+                            table.get(&PROGRESS_TARGET_FD),
+                            Some(&(FdTarget::ProgWrite, false)),
+                            "{ctx}"
+                        );
+                        assert_eq!(
+                            table.get(&CMD_TARGET_FD),
+                            Some(&(FdTarget::CmdRead, false)),
+                            "{ctx}"
+                        );
+                        assert_eq!(
+                            table.get(&SHM_TARGET_FD),
+                            Some(&(FdTarget::Shm, false)),
+                            "{ctx}"
+                        );
+                        assert!(
+                            !matches!(
+                                table.get(&libc::STDOUT_FILENO).map(|(t, _)| *t),
+                                Some(
+                                    FdTarget::ProgRead
+                                        | FdTarget::ProgWrite
+                                        | FdTarget::CmdRead
+                                        | FdTarget::CmdWrite
+                                        | FdTarget::Shm
+                                )
+                            ),
+                            "stdout aliased IPC fd [{ctx}]: {:?}",
+                            table.get(&libc::STDOUT_FILENO)
+                        );
+                        assert!(
+                            !table.contains_key(&libc::STDERR_FILENO),
+                            "reused fd 2 was not closed [{ctx}]"
+                        );
+                        assert!(
+                            !table.values().any(|(t, _)| *t == FdTarget::ProgRead),
+                            "ProgRead leaked [{ctx}]"
+                        );
+                        assert!(
+                            !table.values().any(|(t, _)| *t == FdTarget::CmdWrite),
+                            "CmdWrite leaked [{ctx}]"
+                        );
+                        let count_of =
+                            |kind: FdTarget| table.values().filter(|(t, _)| *t == kind).count();
+                        assert_eq!(count_of(FdTarget::ProgWrite), 1, "{ctx}");
+                        assert_eq!(count_of(FdTarget::CmdRead), 1, "{ctx}");
+                        assert_eq!(count_of(FdTarget::Shm), 1, "{ctx}");
+                        verified_states += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        verified_states > 1_500,
+        "expected >1500 exhaustive fd 2 collision states, got {verified_states}"
+    );
+}
+
 /// Proof: `ShmPool` checked multiplication overflow guard + memfd read/write visibility & slot lifecycle.
 #[test]
 fn prop_shm_pool_checked_overflow_and_slot_visibility() {

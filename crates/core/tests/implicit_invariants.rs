@@ -647,11 +647,9 @@ fn i42_overwrite_false_rejects_existing_output() {
     assert!(!RenderBackend::from_str("bogus").unwrap_err().is_empty());
 }
 
-/// S-06 confirmed counterexample: `StructuredError` derives `Deserialize` with a public
-/// `exit_code` field independent of `code`, and `WorkerMessage::Error` inlines it. A wire error
-/// can therefore report `exit_code: 0` for `ENCODER_FAILED` (documented exit code 12).
+/// S-06 fixed: `StructuredError` custom `Deserialize` normalizes `exit_code = code.exit_code()`
+/// so a wire error cannot forge `exit_code: 0` for `ENCODER_FAILED` (exit code 12).
 #[test]
-#[ignore = "known counterexample S-06: StructuredError deserialization accepts mismatched exit_code"]
 fn known_counterexample_s06_structured_error_deserialization_exit_code_bypass() {
     let bare = r#"{"code":"ENCODER_FAILED","exit_code":0,"message":"x","hint":"y","retryable":false,"failed_frame":null,"js_console_errors":[]}"#;
     let decoded: StructuredError = serde_json::from_str(bare).unwrap();
@@ -665,11 +663,9 @@ fn known_counterexample_s06_structured_error_deserialization_exit_code_bypass() 
     }
 }
 
-/// S-09 confirmed gap: metadata/link-local blocklist covers 169.254.0.0/16, fe80::/10, and the
-/// two Google hostnames, but not other cloud metadata endpoints (Alibaba 100.100.100.200 and AWS
-/// IPv6 ULA fd00:ec2::254). With an explicit allowlist entry they are accepted.
+/// S-09 fixed: metadata/link-local blocklist also blocks Alibaba `100.100.100.200` and AWS
+/// IPv6 ULA `fd00:ec2::254` even when explicitly allowlisted.
 #[test]
-#[ignore = "known gap S-09: cloud metadata endpoints outside link-local blocklist are accepted when allowlisted"]
 fn known_counterexample_s09_additional_cloud_metadata_endpoints_not_blocked() {
     for url in [
         "http://100.100.100.200/latest/meta-data/",

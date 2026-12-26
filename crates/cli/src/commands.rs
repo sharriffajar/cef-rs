@@ -287,7 +287,7 @@ fn emit_err(as_json: bool, err: &StructuredError) -> u8 {
             err.code, err.message, err.hint
         );
     }
-    err.exit_code
+    err.code.exit_code()
 }
 
 pub fn dispatch(cli: Cli) -> u8 {
@@ -317,7 +317,7 @@ pub fn dispatch(cli: Cli) -> u8 {
                             err.code, err.message, err.hint
                         );
                     }
-                    err.exit_code
+                    err.code.exit_code()
                 }
             }
         }

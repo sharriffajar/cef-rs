@@ -56,7 +56,7 @@ impl CefRendererMcpServer {
     }
 
     #[tool(
-        description = "Start an asynchronous parallel multi-worker MP4 render job and return a job handle immediately."
+        description = "Start an asynchronous parallel multi-worker video render job (MP4 or transparent WebM/MOV/MKV) and return a job handle immediately."
     )]
     async fn start_render_job(
         &self,

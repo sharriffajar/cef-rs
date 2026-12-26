@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -15,7 +16,9 @@ const STDERR_RING_LIMIT_BYTES: usize = 16 * 1024;
 /// buffer and writes them straight to the pipe instead of copying each frame twice.
 const STDIN_BUF_CAP_BYTES: usize = 64 * 1024;
 static HW_ENCODER_CACHE: OnceLock<Option<HwEncoder>> = OnceLock::new();
+static NEXT_TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
 const HW_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_FFMPEG_FINISH_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn enc_err(
     code: ErrorCode,
@@ -810,6 +813,44 @@ pub fn temp_output_path_for(output_path: &Path) -> PathBuf {
     }
 }
 
+/// Builds a process- and invocation-unique hidden sibling temp path for atomic rename so
+/// concurrent `FfmpegPipe` instances targeting the same output path never collide (S-08).
+fn unique_temp_output_path_for(output_path: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let nonce = NEXT_TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let file_name = output_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "output.mp4".to_string());
+    let extension = output_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("mp4")
+        .to_ascii_lowercase();
+    let tmp_name = if extension == "mp4" {
+        format!(".{file_name}.{pid}.{nonce}.tmp.mp4")
+    } else {
+        let stem = output_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("output");
+        format!(".{stem}.{pid}.{nonce}.tmp.{extension}")
+    };
+    match output_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
+fn configured_ffmpeg_finish_timeout() -> Duration {
+    std::env::var("CEF_RS_FFMPEG_FINISH_TIMEOUT_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(|ms| Duration::from_millis(ms.max(50)))
+        .unwrap_or(DEFAULT_FFMPEG_FINISH_TIMEOUT)
+}
+
 /// Capture-specific FFmpeg ingest/output options (opaque H.264 remains the default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FfmpegSpawnOptions {
@@ -846,6 +887,7 @@ pub struct FfmpegPipe {
     width: u32,
     height: u32,
     frame_bytes: usize,
+    expected_next_frame: u32,
     output_path: PathBuf,
     tmp_output_path: PathBuf,
     child: Child,
@@ -934,7 +976,7 @@ impl FfmpegPipe {
                     None,
                 )
             })?;
-        let tmp_output_path = temp_output_path_for(cfg.output_path);
+        let tmp_output_path = unique_temp_output_path_for(cfg.output_path);
         let video_size = format!("{}x{}", cfg.width, cfg.height);
         let fps_str = cfg.fps.to_string();
         let timescale = ((cfg.fps as u64) * 1000).to_string();
@@ -1109,6 +1151,7 @@ impl FfmpegPipe {
             width: cfg.width,
             height: cfg.height,
             frame_bytes,
+            expected_next_frame: 0,
             output_path: cfg.output_path.to_path_buf(),
             tmp_output_path,
             child,
@@ -1125,7 +1168,11 @@ impl FfmpegPipe {
         self.write_frame(frame_index, data, self.width, self.height)
     }
 
-    pub fn finish_pipe(mut self) -> RenderResult<()> {
+    pub fn finish_pipe(self) -> RenderResult<()> {
+        self.finish_pipe_with_timeout(configured_ffmpeg_finish_timeout())
+    }
+
+    pub fn finish_pipe_with_timeout(mut self, timeout: Duration) -> RenderResult<()> {
         let mut flush_error = None;
         if let Some(mut writer) = self.stdin.take() {
             if let Err(err) = writer.flush() {
@@ -1133,16 +1180,51 @@ impl FfmpegPipe {
             }
             drop(writer);
         }
-        let status = self.child.wait().map_err(|err| {
-            let _ = std::fs::remove_file(&self.tmp_output_path);
-            enc_err(
-                ErrorCode::EncoderFailed,
-                format!("Failed waiting on ffmpeg encoder process: {err}"),
-                "Retry the render.",
-                true,
-                None,
-            )
-        })?;
+        let deadline = Instant::now() + timeout;
+        let mut poll = Duration::from_millis(2);
+        let status = loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = self.child.kill();
+                        let _ = self.child.wait();
+                        let stderr_log = self
+                            .stderr_thread
+                            .take()
+                            .and_then(|h| h.join().ok())
+                            .unwrap_or_default();
+                        let _ = std::fs::remove_file(&self.tmp_output_path);
+                        return Err(enc_err(
+                            ErrorCode::EncoderFailed,
+                            format!(
+                                "FFmpeg encoder did not exit within {}ms after closing stdin: {}",
+                                timeout.as_millis(),
+                                stderr_log.trim()
+                            ),
+                            "Inspect FFmpeg stderr logs, disk space, and hardware encoder health.",
+                            true,
+                            None,
+                        ));
+                    }
+                    std::thread::sleep(poll);
+                    poll = (poll * 2).min(Duration::from_millis(25));
+                }
+                Err(err) => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    let _ = self.stderr_thread.take().and_then(|h| h.join().ok());
+                    let _ = std::fs::remove_file(&self.tmp_output_path);
+                    return Err(enc_err(
+                        ErrorCode::EncoderFailed,
+                        format!("Failed waiting on ffmpeg encoder process: {err}"),
+                        "Retry the render.",
+                        true,
+                        None,
+                    ));
+                }
+            }
+        };
         let stderr_log = self
             .stderr_thread
             .take()
@@ -1219,6 +1301,18 @@ impl FrameSink for FfmpegPipe {
                 Some(frame_index),
             ));
         }
+        if frame_index != self.expected_next_frame {
+            return Err(enc_err(
+                ErrorCode::EncoderFailed,
+                format!(
+                    "Out-of-order or duplicate frame {frame_index} written to FFmpeg sink (expected {}).",
+                    self.expected_next_frame
+                ),
+                "Frames must be written in strictly ascending order starting at 0.",
+                false,
+                Some(frame_index),
+            ));
+        }
         let writer = self.stdin.as_mut().ok_or_else(|| {
             enc_err(
                 ErrorCode::EncoderFailed,
@@ -1236,7 +1330,9 @@ impl FrameSink for FfmpegPipe {
                 true,
                 Some(frame_index),
             )
-        })
+        })?;
+        self.expected_next_frame = self.expected_next_frame.saturating_add(1);
+        Ok(())
     }
 
     fn finish(self: Box<Self>) -> RenderResult<()> {
@@ -1258,20 +1354,25 @@ fn drain_bounded_stderr(stderr: Option<std::process::ChildStderr>) -> String {
 fn drain_bounded_reader<R: Read>(mut reader: R) -> String {
     let mut ring = VecDeque::with_capacity(STDERR_RING_LIMIT_BYTES);
     let mut buf = [0u8; 4096];
-    while let Ok(n) = reader.read(&mut buf) {
-        if n == 0 {
-            break;
-        }
-        let chunk = &buf[..n];
-        if chunk.len() >= STDERR_RING_LIMIT_BYTES {
-            ring.clear();
-            ring.extend(&chunk[chunk.len() - STDERR_RING_LIMIT_BYTES..]);
-        } else {
-            let drop_count = (ring.len() + chunk.len()).saturating_sub(STDERR_RING_LIMIT_BYTES);
-            for _ in 0..drop_count {
-                ring.pop_front();
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let chunk = &buf[..n];
+                if chunk.len() >= STDERR_RING_LIMIT_BYTES {
+                    ring.clear();
+                    ring.extend(&chunk[chunk.len() - STDERR_RING_LIMIT_BYTES..]);
+                } else {
+                    let drop_count =
+                        (ring.len() + chunk.len()).saturating_sub(STDERR_RING_LIMIT_BYTES);
+                    for _ in 0..drop_count {
+                        ring.pop_front();
+                    }
+                    ring.extend(chunk);
+                }
             }
-            ring.extend(chunk);
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
     }
     let ring = ring.make_contiguous();

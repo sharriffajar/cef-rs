@@ -2,7 +2,11 @@ use crate::doctor::{locate_worker_binary, resolve_cef_dir};
 use crate::platform;
 use crate::platform::shm::ShmAttachment;
 use crate::shm_pool::{ShmPool, ShmRegion};
-use crate::worker_ipc::{parse_worker_message_line, spawn_worker, WorkerProcess, WorkerSpawnSpec};
+use crate::worker_ipc::{
+    ipc_line_too_long_error, is_clean_teardown_ipc_error, parse_worker_message_bytes,
+    read_bounded_ipc_line, spawn_worker, worker_ipc_read_error, BoundedLine, WorkerProcess,
+    WorkerSpawnSpec, MAX_IPC_LINE_BYTES,
+};
 use cef_rs_core::{
     ActiveCaptureCaps, CaptureConfig, CaptureMode, ErrorCode, FrameDispatcher, PreviewJob,
     ProgressEvent, ProgressEventKind, RenderJob, RenderResult, SecurityPolicy, StructuredError,
@@ -10,8 +14,7 @@ use cef_rs_core::{
 };
 use cef_rs_encoder::{FfmpegPipe, FfmpegPipeConfig, FfmpegSpawnOptions};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::BufRead;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -23,8 +26,8 @@ fn ensure_child_subreaper() {
     platform::process::ensure_child_subreaper();
 }
 
-fn reap_zombies_nonblocking() {
-    platform::process::reap_zombies_nonblocking();
+fn reap_process_group_nonblocking(pgid: i32) {
+    platform::process::reap_process_group_nonblocking(pgid);
 }
 
 #[derive(Debug, Clone)]
@@ -132,14 +135,20 @@ enum FirstFrameAction {
 
 struct FirstFrameGuard {
     mode: CaptureMode,
+    timeout: Duration,
+    armed: bool,
+    dispatched_first_frame: bool,
     deadline: Option<Instant>,
     backend: Option<String>,
 }
 
 impl FirstFrameGuard {
-    fn new(mode: CaptureMode) -> Self {
+    fn new(mode: CaptureMode, timeout: Duration) -> Self {
         Self {
             mode,
+            timeout,
+            armed: false,
+            dispatched_first_frame: false,
             deadline: None,
             backend: None,
         }
@@ -148,11 +157,22 @@ impl FirstFrameGuard {
     fn on_worker_ready(&mut self, caps: &ActiveCaptureCaps) {
         if self.mode != CaptureMode::Cpu && is_accelerated_capture_backend(&caps.backend) {
             self.backend = Some(caps.backend.clone());
-            self.deadline = Some(Instant::now() + ACCELERATED_FIRST_FRAME_PROBE_TIMEOUT);
+            self.armed = true;
+        }
+    }
+
+    /// Arms the accelerated first-frame deadline once frame 0 is actually dispatched to a ready
+    /// tab, so slow page loads, asset fetches, or WebGL shader compilation never trigger a
+    /// premature fallback before any frame was requested.
+    fn on_first_frame_assigned(&mut self) {
+        if self.armed && !self.dispatched_first_frame {
+            self.dispatched_first_frame = true;
+            self.deadline = Some(Instant::now() + self.timeout);
         }
     }
 
     fn on_frame_ready(&mut self) {
+        self.armed = false;
         self.deadline = None;
     }
 
@@ -168,6 +188,7 @@ impl FirstFrameGuard {
             return FirstFrameAction::Wait;
         }
         self.deadline = None;
+        self.armed = false;
         match self.mode {
             CaptureMode::Auto => FirstFrameAction::FallbackToCpu,
             CaptureMode::Gpu => FirstFrameAction::FailStrict,
@@ -295,45 +316,114 @@ pub fn run_preview_job_with_capture(
     let pgid = worker.pgid();
     cancel.register_pgid(pgid);
 
+    let (event_tx, event_rx) = mpsc::channel::<OrchEvent>();
+    let progress_reader = worker
+        .take_progress_reader()
+        .expect("freshly spawned worker always owns progress reader");
+    let reader_handle = spawn_progress_reader_thread(progress_reader, event_tx);
+
+    let preview_bound_ms = job
+        .frame_timeout_ms
+        .saturating_mul(job.frames.len() as u64)
+        .saturating_add(15_000);
+    let preview_deadline = started + Duration::from_millis(preview_bound_ms);
+
     let mut written_paths = Vec::with_capacity(validated_paths.len());
-    let mut worker_error = None;
-    let mut render_ms = None;
+    let mut worker_error: Option<StructuredError> = None;
+    let mut read_err: Option<StructuredError> = None;
+    let mut render_ms: Option<u64> = None;
+    let mut timed_out = false;
 
-    // Windows loopback TCP workers may close with WSAECONNRESET (os error 10054) while the
-    // process exits; once every requested preview frame has arrived (or the worker already sent
-    // a structured error), that teardown reset/EOF is a clean end-of-stream rather than a failure.
-    let all_frames_received = std::cell::Cell::new(validated_paths.is_empty());
-    let worker_error_seen = std::cell::Cell::new(false);
-    let read_res = worker.read_messages_until_teardown(
-        |msg| match msg {
-            WorkerMessage::PreviewWritten { path, .. } => {
-                written_paths.push(path);
-                if written_paths.len() >= validated_paths.len() {
-                    all_frames_received.set(true);
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let now = Instant::now();
+        if now >= preview_deadline {
+            timed_out = true;
+            break;
+        }
+        let wait_step = preview_deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(50));
+        match event_rx.recv_timeout(wait_step) {
+            Ok(OrchEvent::WorkerMsg(msg)) => match msg {
+                WorkerMessage::PreviewWritten { path, .. } => {
+                    written_paths.push(path);
                 }
+                WorkerMessage::Completed { elapsed_ms, .. } => {
+                    render_ms = Some(elapsed_ms);
+                    break;
+                }
+                WorkerMessage::TabError { error, .. } | WorkerMessage::Error(error) => {
+                    if worker_error.is_none() {
+                        worker_error = Some(error);
+                    }
+                    break;
+                }
+                _ => {}
+            },
+            Ok(OrchEvent::WorkerReadErr {
+                err,
+                clean_teardown_io,
+            }) => {
+                // Windows loopback TCP workers may close with WSAECONNRESET (os error 10054) while
+                // exiting; once every requested preview frame has arrived (or a structured worker
+                // error was already received), treat that teardown reset/EOF as clean end-of-stream.
+                let allow_clean =
+                    written_paths.len() >= validated_paths.len() || worker_error.is_some();
+                if clean_teardown_io && allow_clean {
+                    break;
+                }
+                read_err = Some(err);
+                break;
             }
-            WorkerMessage::Completed { elapsed_ms, .. } => render_ms = Some(elapsed_ms),
-            WorkerMessage::TabError { error, .. } | WorkerMessage::Error(error)
-                if worker_error.is_none() =>
-            {
-                worker_error = Some(error);
-                worker_error_seen.set(true);
+            Ok(OrchEvent::WorkerEof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                break;
             }
-            _ => {}
-        },
-        || all_frames_received.get() || worker_error_seen.get(),
-    );
+            Ok(OrchEvent::EncodeWritten { .. }) | Ok(OrchEvent::EncodeFailed(_)) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
 
-    if let Err(err) = read_res {
+    if cancel.is_cancelled() || timed_out || read_err.is_some() {
         worker.terminate_and_reap();
+        let _ = reader_handle.join();
         cancel.unregister_pgid(pgid);
-        reap_zombies_nonblocking();
+        reap_process_group_nonblocking(pgid);
+        if let Some(err) = read_err {
+            return Err(err);
+        }
+        if timed_out && !cancel.is_cancelled() {
+            return Err(StructuredError::new(
+                ErrorCode::FrameTimeout,
+                format!("Preview render exceeded hard timeout of {preview_bound_ms}ms."),
+                "Reduce frame count or increase --frame-timeout-ms.",
+                true,
+            ));
+        }
+        return Err(StructuredError::new(
+            ErrorCode::JobCancelled,
+            "Preview render job was cancelled.",
+            "Re-run render_frame when ready.",
+            false,
+        ));
+    }
+
+    if let Some(err) = worker_error {
+        let _ = worker.wait_or_terminate(Duration::from_millis(200));
+        let _ = reader_handle.join();
+        cancel.unregister_pgid(pgid);
+        reap_process_group_nonblocking(pgid);
         return Err(err);
     }
 
-    let exit_status = worker.wait();
+    // Bound exit wait after `Completed` / EOF so a worker keeping the progress pipe open cannot
+    // hang the caller indefinitely.
+    let exit_status = worker.wait_or_terminate(Duration::from_millis(200));
+    let _ = reader_handle.join();
     cancel.unregister_pgid(pgid);
-    reap_zombies_nonblocking();
+    reap_process_group_nonblocking(pgid);
 
     if cancel.is_cancelled() {
         return Err(StructuredError::new(
@@ -342,9 +432,6 @@ pub fn run_preview_job_with_capture(
             "Re-run render_frame when ready.",
             false,
         ));
-    }
-    if let Some(err) = worker_error {
-        return Err(err);
     }
     if written_paths.len() != validated_paths.len() {
         return Err(StructuredError::new(
@@ -359,14 +446,40 @@ pub fn run_preview_job_with_capture(
         ));
     }
 
-    let status = exit_status.map_err(|err| {
+    // Revalidate every worker-reported preview path against the parent's SecurityPolicy and
+    // expected validated output set so a compromised/buggy worker cannot redirect callers
+    // (including MCP `return_base64`) to an arbitrary file outside `allowed_dir`.
+    let mut expected_remaining: HashSet<PathBuf> = validated_paths.iter().cloned().collect();
+    let mut verified_paths = Vec::with_capacity(written_paths.len());
+    for reported in &written_paths {
+        let resolved = ctx.policy.validate_output_path(reported)?;
+        if !expected_remaining.remove(&resolved) {
+            return Err(protocol_violation(format!(
+                "Worker reported unexpected or duplicate preview output path '{}' (not in validated target paths).",
+                reported.display()
+            )));
+        }
+        verified_paths.push(resolved);
+    }
+
+    let status = match exit_status.map_err(|err| {
         StructuredError::new(
             ErrorCode::InternalError,
             format!("Failed waiting for cef-rs-worker: {err}"),
             "Retry.",
             true,
         )
-    })?;
+    })? {
+        Some(status) => status,
+        None => {
+            return Err(StructuredError::new(
+                ErrorCode::InternalError,
+                "cef-rs-worker did not exit cleanly after preview completion and was terminated.",
+                "Check stderr logs and run `cef-rs-renderer doctor`.",
+                true,
+            ));
+        }
+    };
     if !status.success() {
         return Err(StructuredError::new(
             ErrorCode::InternalError,
@@ -378,7 +491,7 @@ pub fn run_preview_job_with_capture(
 
     Ok(PreviewResult {
         frames: job.frames.clone(),
-        output_paths: written_paths,
+        output_paths: verified_paths,
         render_ms: render_ms.unwrap_or_else(|| started.elapsed().as_millis() as u64),
     })
 }
@@ -434,9 +547,14 @@ impl InFlightSlots {
 
 enum OrchEvent {
     WorkerMsg(WorkerMessage),
-    WorkerReadErr(StructuredError),
+    WorkerReadErr {
+        err: StructuredError,
+        clean_teardown_io: bool,
+    },
     WorkerEof,
-    EncodeWritten { slot_id: usize },
+    EncodeWritten {
+        slot_id: usize,
+    },
     EncodeFailed(StructuredError),
 }
 
@@ -479,39 +597,47 @@ fn spawn_progress_reader_thread(
     event_tx: mpsc::Sender<OrchEvent>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let mut line = String::new();
+        let mut line = Vec::with_capacity(256);
         let mut line_no: u64 = 0;
         loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => {
+            match read_bounded_ipc_line(&mut reader, &mut line, MAX_IPC_LINE_BYTES) {
+                Ok(BoundedLine::Eof) => {
                     let _ = event_tx.send(OrchEvent::WorkerEof);
                     break;
                 }
-                Ok(_) => {
+                Ok(BoundedLine::ExceededLimit) => {
                     line_no += 1;
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        match parse_worker_message_line(trimmed, line_no) {
-                            Ok(msg) => {
-                                if event_tx.send(OrchEvent::WorkerMsg(msg)).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(err) => {
-                                let _ = event_tx.send(OrchEvent::WorkerReadErr(err));
+                    let err = ipc_line_too_long_error(&line, line_no, MAX_IPC_LINE_BYTES);
+                    let _ = event_tx.send(OrchEvent::WorkerReadErr {
+                        err,
+                        clean_teardown_io: false,
+                    });
+                    break;
+                }
+                Ok(BoundedLine::Line) => {
+                    line_no += 1;
+                    match parse_worker_message_bytes(&line, line_no) {
+                        Ok(Some(msg)) => {
+                            if event_tx.send(OrchEvent::WorkerMsg(msg)).is_err() {
                                 break;
                             }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            let _ = event_tx.send(OrchEvent::WorkerReadErr {
+                                err,
+                                clean_teardown_io: false,
+                            });
+                            break;
                         }
                     }
                 }
                 Err(err) => {
-                    let _ = event_tx.send(OrchEvent::WorkerReadErr(StructuredError::new(
-                        ErrorCode::InternalError,
-                        format!("Failed reading worker IPC stream: {err}"),
-                        "Retry the render; worker IPC pipe closed unexpectedly.",
-                        true,
-                    )));
+                    let clean_teardown_io = is_clean_teardown_ipc_error(&err);
+                    let _ = event_tx.send(OrchEvent::WorkerReadErr {
+                        err: worker_ipc_read_error(err),
+                        clean_teardown_io,
+                    });
                     break;
                 }
             }
@@ -525,6 +651,7 @@ fn dispatch_available(
     dispatcher: &mut FrameDispatcher,
     worker: &mut WorkerProcess,
     in_flight: &mut InFlightSlots,
+    first_frame_guard: &mut FirstFrameGuard,
 ) -> RenderResult<()> {
     while !idle_tabs.is_empty() && shm_pool.free_count() > 0 {
         let Some(frame) = dispatcher.next_frame_if_allowed() else {
@@ -547,6 +674,7 @@ fn dispatch_available(
             shm_pool.release(slot_id);
             return Err(err);
         }
+        first_frame_guard.on_first_frame_assigned();
     }
     Ok(())
 }
@@ -641,7 +769,6 @@ pub fn run_render_job_with_capture(
         Err(err) => {
             ffmpeg.abort_pipe();
             cancel.set_ffmpeg_pid(None);
-            reap_zombies_nonblocking();
             emit_terminal(&on_progress, ProgressEventKind::Failed, 0, job.total_frames);
             return Err(err);
         }
@@ -659,12 +786,16 @@ pub fn run_render_job_with_capture(
     let reader_handle = spawn_progress_reader_thread(progress_reader, event_tx);
 
     let mut idle_tabs: VecDeque<usize> = VecDeque::with_capacity(tabs);
+    let mut worker_ready_seen = false;
+    let mut seen_ready_tabs = vec![false; tabs];
     let mut reorder: BTreeMap<u32, usize> = BTreeMap::new();
     let mut in_flight = InFlightSlots::default();
     let mut next_submit: u32 = 0;
     let mut fatal_error: Option<StructuredError> = None;
     let mut worker_eof = false;
-    let mut first_frame_guard = FirstFrameGuard::new(capture.capture_mode);
+    let first_frame_timeout =
+        ACCELERATED_FIRST_FRAME_PROBE_TIMEOUT.min(Duration::from_millis(job.frame_timeout_ms));
+    let mut first_frame_guard = FirstFrameGuard::new(capture.capture_mode, first_frame_timeout);
     let mut auto_fallback_reason: Option<String> = None;
 
     while !dispatcher.is_complete() {
@@ -678,6 +809,12 @@ pub fn run_render_job_with_capture(
                     caps,
                     ..
                 } => {
+                    if worker_ready_seen {
+                        fatal_error = Some(protocol_violation(
+                            "Worker emitted duplicate WorkerReady handshake.",
+                        ));
+                        break;
+                    }
                     if protocol_version != WORKER_PROTOCOL_VERSION {
                         fatal_error = Some(protocol_violation(format!(
                             "Worker protocol version mismatch: worker speaks v{protocol_version}, orchestrator requires v{WORKER_PROTOCOL_VERSION}."
@@ -721,9 +858,29 @@ pub fn run_render_job_with_capture(
                             caps.backend, caps.pix_fmt, caps.frame_bytes, reason
                         );
                     }
+                    worker_ready_seen = true;
                     first_frame_guard.on_worker_ready(&caps);
                 }
                 WorkerMessage::TabReady { tab_id } => {
+                    if !worker_ready_seen {
+                        fatal_error = Some(protocol_violation(format!(
+                            "Worker emitted TabReady for tab {tab_id} before completing the WorkerReady handshake."
+                        )));
+                        break;
+                    }
+                    if tab_id >= tabs {
+                        fatal_error = Some(protocol_violation(format!(
+                            "Worker emitted TabReady for unknown tab {tab_id} (expected 0..{tabs})."
+                        )));
+                        break;
+                    }
+                    if seen_ready_tabs[tab_id] {
+                        fatal_error = Some(protocol_violation(format!(
+                            "Worker emitted duplicate TabReady for tab {tab_id}."
+                        )));
+                        break;
+                    }
+                    seen_ready_tabs[tab_id] = true;
                     idle_tabs.push_back(tab_id);
                     if let Err(err) = dispatch_available(
                         &mut idle_tabs,
@@ -731,6 +888,7 @@ pub fn run_render_job_with_capture(
                         &mut dispatcher,
                         &mut worker,
                         &mut in_flight,
+                        &mut first_frame_guard,
                     ) {
                         fatal_error = Some(err);
                         break;
@@ -741,6 +899,12 @@ pub fn run_render_job_with_capture(
                     frame,
                     slot_id,
                 } => {
+                    if !worker_ready_seen {
+                        fatal_error = Some(protocol_violation(format!(
+                            "Worker emitted FrameReady for frame {frame} on tab {tab_id} before completing the WorkerReady handshake."
+                        )));
+                        break;
+                    }
                     first_frame_guard.on_frame_ready();
                     if !shm_pool.is_in_use(slot_id) {
                         fatal_error = Some(protocol_violation(format!(
@@ -795,6 +959,7 @@ pub fn run_render_job_with_capture(
                         &mut dispatcher,
                         &mut worker,
                         &mut in_flight,
+                        &mut first_frame_guard,
                     ) {
                         fatal_error = Some(err);
                         break;
@@ -836,13 +1001,14 @@ pub fn run_render_job_with_capture(
                         &mut dispatcher,
                         &mut worker,
                         &mut in_flight,
+                        &mut first_frame_guard,
                     ) {
                         fatal_error = Some(err);
                         break;
                     }
                 }
             }
-            Ok(OrchEvent::EncodeFailed(err)) | Ok(OrchEvent::WorkerReadErr(err)) => {
+            Ok(OrchEvent::EncodeFailed(err)) | Ok(OrchEvent::WorkerReadErr { err, .. }) => {
                 fatal_error = Some(err);
                 break;
             }
@@ -874,11 +1040,11 @@ pub fn run_render_job_with_capture(
                     fatal_error = Some(StructuredError::new(
                             ErrorCode::InternalError,
                             format!(
-                                "Accelerated capture backend '{}' produced no first frame within {}s; --capture-mode gpu is strict and will not fall back.",
+                                "Accelerated capture backend '{}' produced no first frame within {}ms after frame dispatch; --capture-mode gpu is strict and will not fall back.",
                                 first_frame_guard.backend_name(),
-                                ACCELERATED_FIRST_FRAME_PROBE_TIMEOUT.as_secs()
+                                first_frame_timeout.as_millis()
                             ),
-                            "Use --capture-mode auto for automatic CpuOnPaint fallback or inspect the Windows GPU/D3D11 driver.",
+                            "Use --capture-mode auto for automatic CpuOnPaint fallback or inspect the GPU driver and worker logs.",
                             true,
                         ));
                     break;
@@ -908,7 +1074,7 @@ pub fn run_render_job_with_capture(
         let _ = reader_handle.join();
         cancel.unregister_pgid(pgid);
         cancel.set_ffmpeg_pid(None);
-        reap_zombies_nonblocking();
+        reap_process_group_nonblocking(pgid);
         let fallback_capture = CaptureConfig {
             capture_mode: CaptureMode::Cpu,
             ..capture.clone()
@@ -927,7 +1093,7 @@ pub fn run_render_job_with_capture(
         let _ = reader_handle.join();
         cancel.unregister_pgid(pgid);
         cancel.set_ffmpeg_pid(None);
-        reap_zombies_nonblocking();
+        reap_process_group_nonblocking(pgid);
 
         if let Some(err) = fatal_error {
             emit_terminal(
@@ -975,7 +1141,7 @@ pub fn run_render_job_with_capture(
     let _ = reader_handle.join();
     cancel.unregister_pgid(pgid);
     cancel.set_ffmpeg_pid(None);
-    reap_zombies_nonblocking();
+    reap_process_group_nonblocking(pgid);
 
     if let Err(err) = encode_result {
         emit_terminal(
@@ -1055,36 +1221,56 @@ mod tests {
             begin_frame_active: true,
             fallback_reason: None,
         };
-        let mut auto_guard = FirstFrameGuard::new(CaptureMode::Auto);
+        let mut auto_guard =
+            FirstFrameGuard::new(CaptureMode::Auto, ACCELERATED_FIRST_FRAME_PROBE_TIMEOUT);
         auto_guard.on_worker_ready(&caps);
+        // Must NOT expire while the page is still loading before frame 0 is dispatched.
+        assert!(auto_guard.deadline.is_none());
+        assert_eq!(
+            auto_guard.poll(Instant::now() + Duration::from_secs(60)),
+            FirstFrameAction::Wait
+        );
+        auto_guard.on_first_frame_assigned();
         let deadline = auto_guard
             .deadline
-            .expect("accelerated auto guard arms deadline");
+            .expect("accelerated auto guard arms deadline on first AssignFrame");
+        // Subsequent assignments do not reset the armed deadline.
+        auto_guard.on_first_frame_assigned();
+        assert_eq!(auto_guard.deadline, Some(deadline));
         assert_eq!(
             auto_guard.poll(deadline - Duration::from_millis(1)),
             FirstFrameAction::Wait
         );
         assert_eq!(auto_guard.poll(deadline), FirstFrameAction::FallbackToCpu);
 
-        let mut auto_with_frame = FirstFrameGuard::new(CaptureMode::Auto);
+        let mut auto_with_frame =
+            FirstFrameGuard::new(CaptureMode::Auto, ACCELERATED_FIRST_FRAME_PROBE_TIMEOUT);
         auto_with_frame.on_worker_ready(&caps);
+        auto_with_frame.on_first_frame_assigned();
         auto_with_frame.on_frame_ready();
         assert_eq!(
             auto_with_frame.poll(Instant::now() + Duration::from_secs(60)),
             FirstFrameAction::Wait
         );
 
-        let mut gpu_guard = FirstFrameGuard::new(CaptureMode::Gpu);
+        let mut gpu_guard =
+            FirstFrameGuard::new(CaptureMode::Gpu, ACCELERATED_FIRST_FRAME_PROBE_TIMEOUT);
         gpu_guard.on_worker_ready(&caps);
-        let deadline = gpu_guard.deadline.expect("strict gpu guard arms deadline");
+        assert!(gpu_guard.deadline.is_none());
+        gpu_guard.on_first_frame_assigned();
+        let deadline = gpu_guard
+            .deadline
+            .expect("strict gpu guard arms deadline on first AssignFrame");
         assert_eq!(gpu_guard.poll(deadline), FirstFrameAction::FailStrict);
 
         // CPU fallback caps never arm the accelerated first-frame guard.
-        let mut cpu_guard = FirstFrameGuard::new(CaptureMode::Auto);
+        let mut cpu_guard =
+            FirstFrameGuard::new(CaptureMode::Auto, ACCELERATED_FIRST_FRAME_PROBE_TIMEOUT);
         cpu_guard.on_worker_ready(&ActiveCaptureCaps {
             backend: "cpu-onpaint".to_string(),
             ..caps
         });
+        cpu_guard.on_first_frame_assigned();
         assert_eq!(
             cpu_guard.poll(Instant::now() + Duration::from_secs(60)),
             FirstFrameAction::Wait

@@ -815,26 +815,56 @@ impl FrameStepper {
                 if let Err(err) = self.capture_backend.submit_paint(frame_data) {
                     return self.fail(err.with_failed_frame(Some(frame)));
                 }
-                let path = self
-                    .preview_paths
-                    .get(self.frame_counter)
-                    .cloned()
-                    .unwrap_or_else(|| PathBuf::from(format!("frame_{frame:06}.png")));
-                if let Some(mut slot) = self.reserved_buffer.take() {
-                    slot.copy_from_slice(frame_data);
-                    if let Some(enc) = &self.encoder {
-                        if !enc.submit_frame(frame, path, slot, self.width, self.height) {
-                            return self.fail(
-                                StructuredError::new(
-                                    ErrorCode::EncoderFailed,
-                                    "Preview encoder channel closed unexpectedly while submitting frame.",
-                                    "Verify output directory permissions and disk space.",
-                                    false,
-                                )
-                                .with_failed_frame(Some(frame)),
-                            );
-                        }
-                    }
+                let Some(path) = self.preview_paths.get(self.frame_counter).cloned() else {
+                    return self.fail(
+                        StructuredError::new(
+                            ErrorCode::InternalError,
+                            format!(
+                                "Preview output path missing for frame {frame} (index {} of {}).",
+                                self.frame_counter,
+                                self.preview_paths.len()
+                            ),
+                            "Ensure preview_paths matches requested frames.",
+                            false,
+                        )
+                        .with_failed_frame(Some(frame)),
+                    );
+                };
+                let Some(mut slot) = self.reserved_buffer.take() else {
+                    return self.fail(
+                        StructuredError::new(
+                            ErrorCode::InternalError,
+                            format!(
+                                "Preview frame {frame} painted without an acquired encoder buffer."
+                            ),
+                            "Internal preview buffer pool invariant violation.",
+                            false,
+                        )
+                        .with_failed_frame(Some(frame)),
+                    );
+                };
+                let Some(enc) = &self.encoder else {
+                    return self.fail(
+                        StructuredError::new(
+                            ErrorCode::InternalError,
+                            format!("Preview encoder missing while handling frame {frame}."),
+                            "Internal preview encoder initialization error.",
+                            false,
+                        )
+                        .with_failed_frame(Some(frame)),
+                    );
+                };
+                slot.copy_from_slice(frame_data);
+                if !enc.submit_frame(frame, path, slot, self.width, self.height) {
+                    return self.fail(
+                        StructuredError::new(
+                            ErrorCode::EncoderFailed,
+                            "Preview encoder channel closed unexpectedly while submitting frame.",
+                            "Verify output directory permissions and disk space.",
+                            false,
+                        )
+                        .with_failed_frame(Some(frame)),
+                    );
                 }
                 self.frame_counter += 1;
                 self.advance_preview_queue()
