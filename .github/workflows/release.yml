@@ -42,12 +42,6 @@ jobs:
             cef_dir: .cef/windows64
             archive: cef-rs-windows-x86_64.zip
             package_kind: zip
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            platform: macosarm64
-            cef_dir: .cef/macosarm64
-            archive: cef-rs-macos-arm64.tar.gz
-            package_kind: tar
     runs-on: ${{ matrix.os }}
     env:
       CEF_PATH: ${{ github.workspace }}/${{ matrix.cef_dir }}
@@ -162,17 +156,16 @@ jobs:
           body: |
             ## cef-rs ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
-            Cross-platform prebuilt archives for Linux x86_64, Linux ARM64, Windows x86_64, and macOS Apple Silicon.
+            Cross-platform prebuilt archives for Linux x86_64, Linux ARM64, and Windows x86_64.
 
             - `cef-rs-linux-x86_64.tar.gz`
             - `cef-rs-linux-arm64.tar.gz`
             - `cef-rs-windows-x86_64.zip`
-            - `cef-rs-macos-arm64.tar.gz`
             - `SHA256SUMS.txt`
 
             ### v0.3.0 Highlights
 
-            - **Stable release:** `v0.3.0` promotes the `v0.3.0-rc.*` line to the latest stable release, with prebuilt archives for Linux x86_64, Linux ARM64, Windows x86_64, and macOS Apple Silicon.
+            - **Stable release:** `v0.3.0` promotes the `v0.3.0-rc.*` line to the latest stable release, with prebuilt archives for Linux x86_64, Linux ARM64, and Windows x86_64.
             - **Transparent alpha output (`--transparent`):** WebM VP9 (`yuva420p`), ProRes 4444 (`yuva444p10le`), FFV1 (`bgra`), raw RGBA (`raw-rgba`), and PNG sequences, with a branchless straight-alpha un-premultiply LUT (`--alpha-mode straight`, default) and fail-fast rejection of `.mp4`/`.m4v`/H.264 output.
             - **GPU accelerated capture & lockstep stepping (`--capture-mode auto|gpu|cpu`, `--begin-frame-mode auto|external|raf`):** Windows D3D11 (`OpenSharedResource1` + `ID3D11VideoProcessor` NV12), Linux Vulkan DMA-BUF (`dup(fd)` + SPIR-V NV12), and macOS IOSurface + Metal NV12 backends with `SendExternalBeginFrame` stepping.
             - **Auto-capture resilience:** a 5 s `FirstFrameGuard` automatically falls back to `CpuOnPaint` when accelerated capture produces no first frame, and a zero-delay AMD + CEF 156–159 guard (`CEF #4354`) selects `CpuOnPaint` immediately on AMD/Radeon GPUs while CEF >= 160 and non-AMD GPUs keep `OnAcceleratedPaint`; explicit `--capture-mode gpu` remains strict.
@@ -194,5 +187,4 @@ jobs:
             dist/cef-rs-linux-x86_64.tar.gz
             dist/cef-rs-linux-arm64.tar.gz
             dist/cef-rs-windows-x86_64.zip
-            dist/cef-rs-macos-arm64.tar.gz
             dist/SHA256SUMS.txt

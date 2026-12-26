@@ -59,10 +59,6 @@ jobs:
             target: x86_64-pc-windows-msvc
             platform: windows64
             cef_dir: .cef/windows64
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            platform: macosarm64
-            cef_dir: .cef/macosarm64
     runs-on: ${{ matrix.os }}
     env:
       CEF_PATH: ${{ github.workspace }}/${{ matrix.cef_dir }}
@@ -85,10 +81,6 @@ jobs:
             libdrm2 libgbm1 libasound2t64 libxkbcommon0 libx11-6 libx11-xcb1 \
             libxcb1 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
             libpango-1.0-0 libcairo2 fontconfig fonts-liberation ffmpeg
-
-      - name: Install macOS FFmpeg
-        if: runner.os == 'macOS'
-        run: brew install ffmpeg
 
       - name: Install Windows FFmpeg
         if: runner.os == 'Windows'
