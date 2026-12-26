@@ -2,7 +2,7 @@ use super::{sentinel_pixel_is_opaque, unpremultiply_bgra_to_bgra, AcceleratedCap
 use crate::shm::WorkerShm;
 use cef_rs_core::{AlphaMode, CaptureConfig, ErrorCode, RenderResult, StructuredError};
 
-/// PR 1 CPU capture backend wrapping the existing `OnPaint` BGRA buffer flow.
+/// CPU capture backend wrapping CEF's `OnPaint` BGRA buffer flow.
 #[derive(Debug, Default)]
 pub struct CpuOnPaintBackend;
 

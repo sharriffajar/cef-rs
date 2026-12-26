@@ -37,7 +37,7 @@ pub enum ProgressFormat {
 
 #[derive(Debug, Clone, Args)]
 pub struct CaptureFlags {
-    /// Capture backend selection (PR 1: auto resolves to CpuOnPaint; gpu fails fast).
+    /// Capture backend selection (`auto` prefers OS GPU capture with CpuOnPaint fallback; `gpu` fails fast; `cpu` forces CpuOnPaint).
     #[arg(long, default_value = "auto", value_parser = ["auto", "gpu", "cpu"])]
     pub capture_mode: String,
     /// Begin-frame scheduling mode.

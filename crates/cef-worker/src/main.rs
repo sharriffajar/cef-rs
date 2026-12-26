@@ -205,6 +205,7 @@ fn main() {
         cef_rs_core::RenderBackend::CpuSwiftShader,
         flags::BridgeMode::Required,
         PumpSignal::new(),
+        Vec::new(),
     );
     let sub_exit = execute_process(
         Some(main_args),
@@ -405,6 +406,10 @@ fn main() {
     let mut accelerated_context_present = false;
     #[allow(unused_mut)]
     let mut accelerated_caps: Option<ActiveCaptureCaps> = None;
+    #[allow(unused_mut)]
+    let mut selected_adapter_luid: Option<String> = std::env::var("CEF_RS_ADAPTER_LUID").ok();
+    #[allow(unused_mut)]
+    let mut selected_drm_node: Option<String> = std::env::var("CEF_RS_DRM_NODE").ok();
     #[cfg(target_os = "windows")]
     if args.mode == WorkerMode::Render
         && capture.capture_mode != CaptureMode::Cpu
@@ -418,6 +423,9 @@ fn main() {
         };
         match WinD3D11CaptureBackend::new(args.width, args.height, pix_fmt, args.fps) {
             Ok(backend) => {
+                if let Some(luid) = backend.adapter_luid_switch() {
+                    selected_adapter_luid = Some(luid);
+                }
                 let backend = Arc::new(Mutex::new(backend));
                 let ctx = Arc::new(WinCaptureContext {
                     backend,
@@ -466,6 +474,9 @@ fn main() {
         };
         match LinuxDmaBufCaptureBackend::new(args.width, args.height, pix_fmt, args.fps) {
             Ok(backend) => {
+                if let Some(node) = backend.drm_render_node() {
+                    selected_drm_node = Some(node.to_string());
+                }
                 let backend = Arc::new(Mutex::new(backend));
                 let ctx = Arc::new(LinuxCaptureContext {
                     backend,
@@ -605,7 +616,17 @@ fn main() {
         }
     }
 
-    let mut cef_app = WorkerApp::new(args.backend, args.bridge_mode, Arc::clone(&pump_signal));
+    let extra_switches = flags::gpu_adapter_switches_for_backend(
+        args.backend,
+        selected_adapter_luid.as_deref(),
+        selected_drm_node.as_deref(),
+    );
+    let mut cef_app = WorkerApp::new(
+        args.backend,
+        args.bridge_mode,
+        Arc::clone(&pump_signal),
+        extra_switches,
+    );
     let locales_dir = args.cef_dir.join("locales");
     let log_file = cache_dir.join("cef.log");
 

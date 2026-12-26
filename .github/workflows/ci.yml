@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_gpu_smoke:
+        description: "Run self-hosted GPU smoke & validation-layer job"
+        type: boolean
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -84,6 +90,14 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install ffmpeg
 
+      - name: Install Windows FFmpeg
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+          }
+
       - name: Cache CEF binaries
         id: cache-cef
         uses: actions/cache@v4
@@ -111,18 +125,93 @@ jobs:
       - name: Run pure-Rust workspace tests
         run: cargo test --locked --workspace --exclude cef-rs-worker
 
-      - name: Build cef-rs-worker
-        run: cargo build --locked -p cef-rs-worker
+      - name: Build cef-rs-renderer & cef-rs-worker
+        run: |
+          cargo build --locked -p cef-rs-cli
+          cargo build --locked -p cef-rs-worker
 
       - name: Test cef-rs-worker
         run: cargo test --locked -p cef-rs-worker
 
-      - name: Clippy cef-rs-worker (Linux x86_64)
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
+      - name: Clippy cef-rs-worker
         run: cargo clippy -p cef-rs-worker --all-targets --locked -- -D warnings
 
-      - name: End-to-end smoke test (Linux x86_64)
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
+      - name: End-to-end smoke test (Unix)
+        if: runner.os != 'Windows'
         run: |
+          chmod +x scripts/ci-smoke.sh
           ./target/debug/cef-rs-renderer doctor --cef-dir "$CEF_PATH" --json
           ./scripts/ci-smoke.sh ./target/debug/cef-rs-renderer "$CEF_PATH" "$PWD/js-bridge"
+
+      - name: End-to-end smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/ci-smoke.ps1 -Renderer .\target\debug\cef-rs-renderer.exe -CefDir "$env:CEF_PATH" -SceneDir "$PWD\js-bridge"
+
+  gpu-smoke:
+    name: Self-hosted GPU smoke & validation layers
+    if: github.event_name == 'workflow_dispatch' && inputs.run_gpu_smoke == true
+    runs-on: [self-hosted, gpu]
+    env:
+      CEF_RS_VK_VALIDATION: "1"
+      CEF_RS_D3D11_DEBUG: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binaries
+        run: |
+          cargo build --release --locked -p cef-rs-cli
+          cargo build --release --locked -p cef-rs-worker
+
+      - name: GPU doctor & accelerated render determinism check (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          ./target/release/cef-rs-renderer doctor --json
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+          for run in 1 2; do
+            ./target/release/cef-rs-renderer render \
+              --allow-file-root "$PWD/js-bridge" \
+              --url "file://$PWD/js-bridge/test-scene.html" \
+              --width 1280 --height 720 --fps 30 --total-frames 12 \
+              --workers 1 --backend gpu-vulkan --capture-mode auto \
+              --output "$WORK_DIR/gpu_${run}.mp4" \
+              --progress-format none --overwrite --json
+            ffmpeg -v error -i "$WORK_DIR/gpu_${run}.mp4" -map 0:v:0 -f framemd5 - | grep -v '^#' > "$WORK_DIR/gpu_${run}.framemd5"
+          done
+          cmp "$WORK_DIR/gpu_1.framemd5" "$WORK_DIR/gpu_2.framemd5"
+
+      - name: GPU doctor & accelerated render determinism check (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\target\release\cef-rs-renderer.exe doctor --json
+          $work = Join-Path ([System.IO.Path]::GetTempPath()) ("cef-rs-gpu-" + [System.Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          try {
+            $sceneDir = (Resolve-Path "$PWD\js-bridge").Path
+            $sceneUrl = "file:///" + ((Join-Path $sceneDir "test-scene.html") -replace "\\", "/")
+            foreach ($run in @(1, 2)) {
+              $mp4 = Join-Path $work "gpu_${run}.mp4"
+              .\target\release\cef-rs-renderer.exe render `
+                --allow-file-root $sceneDir --url $sceneUrl `
+                --width 1280 --height 720 --fps 30 --total-frames 12 `
+                --workers 1 --backend gpu-d3d11 --capture-mode auto `
+                --output $mp4 --progress-format none --overwrite --json
+              if ($LASTEXITCODE -ne 0) { throw "GPU render failed (exit $LASTEXITCODE)" }
+              $md5 = (& ffmpeg -v error -i $mp4 -map 0:v:0 -f framemd5 -) | Where-Object { $_ -and -not $_.StartsWith("#") }
+              Set-Content -Path (Join-Path $work "gpu_${run}.framemd5") -Value $md5 -Encoding ascii
+            }
+            $h1 = (Get-FileHash -Algorithm SHA256 (Join-Path $work "gpu_1.framemd5")).Hash
+            $h2 = (Get-FileHash -Algorithm SHA256 (Join-Path $work "gpu_2.framemd5")).Hash
+            if ($h1 -ne $h2) { throw "GPU framemd5 mismatch: $h1 vs $h2" }
+          }
+          finally {
+            Remove-Item -Recurse -Force $work
+          }

@@ -434,8 +434,8 @@ pub mod cef_platform {
     }
 
     pub fn gpu_environment() -> (Vec<String>, Vec<String>, String) {
-        // Shared cached GPU vendor/name detection (one PowerShell query per process) with the
-        // FFmpeg encoder probing path.
+        // Shared cached GPU vendor/name detection (native DXGI adapter enumeration, cached once per
+        // process) shared with FFmpeg hardware encoder probing.
         let devices = cef_rs_encoder::detect_gpu_vendor_strings().to_vec();
         let has_gpu = !devices.is_empty();
         let mut backends = vec!["cpu-swiftshader".to_string()];

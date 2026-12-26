@@ -282,7 +282,7 @@ impl Default for CaptureConfig {
 }
 
 impl CaptureConfig {
-    /// PR 1 resolves Auto to the existing CPU OnPaint backend until OS GPU capture lands.
+    /// Default fallback capture backend name advertised when no OS GPU capture backend is active.
     pub fn effective_backend_name(&self) -> &'static str {
         "cpu-onpaint"
     }
@@ -298,14 +298,12 @@ impl CaptureConfig {
         }
     }
 
-    /// Pixel format the PR 1 CPU OnPaint worker advertises in its capability handshake.
+    /// Default CPU OnPaint pixel format advertised in the capability handshake.
     pub fn expected_pixel_format(&self) -> PixelFormat {
         PixelFormat::Bgra8
     }
 }
 
-/// Planned capture pixel format for a render backend on the current OS. PR 2 Windows GPU capture
-/// uses NV12 for opaque output and BGRA8 for transparent output; other paths remain BGRA8.
 /// Exact fallback reason emitted when the zero-delay AMD + CEF 156-159 guard trips.
 pub const CEF_AMD_SHARED_TEXTURE_FALLBACK_REASON: &str =
     "CEF 156-159 shared-texture OSR allocation bug on AMD GPU (upstream CEF #4354); using CpuOnPaint";

@@ -11,6 +11,12 @@ description = "Frame sinks (central FFmpeg raw BGRA pipe with optional AAC mux a
 cef-rs-core = { workspace = true }
 png = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+] }
+
 [dev-dependencies]
 proptest = "1"
 tempfile = { workspace = true }

@@ -1,5 +1,7 @@
 # Implicit Invariant Proofs and Counterexample Evidence
 
+> **Post-P1/P2 Update:** All 14 formerly-`#[ignore]` counterexample tests below (`F-03`, `S-01`..`S-06`, `S-08`..`S-10`, `S-12`..`S-14`) plus inspection gaps `S-07` (bounded IPC line reader), `S-11` (deterministic worker exit-code order), and `I-43` (bounded `doctor` subprocess timeouts) have been fixed, un-ignored, and verified passing (`169 passed, 0 failed, 0 ignored`). The sections below are preserved as the original `06ee857` audit record; see [final-verification.md](final-verification.md) for current verification totals.
+
 **Repository:** `/root/.t3/projects/cef-rs` (HEAD `06ee857` + approved working-tree changes)  
 **Bead:** `cell--me9yi-mxtfvpvk9lj` (agent `invariants`)  
 **Source audit:** `docs/audit-fixed-bugs-invariants.md` (I-01..I-44, S-01..S-14)

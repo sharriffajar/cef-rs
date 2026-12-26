@@ -4,7 +4,8 @@
 
 use super::{
     decode_sentinel_pixel, finalize_capture_slot, pack_bgra_to_shm, pack_nv12_to_shm,
-    pack_rgba_to_shm, AcceleratedCaptureBackend, CaptureConfig, CaptureRing, PendingGpuFrame,
+    pack_rgba_to_shm, parse_env_strict, parse_env_truthy, select_gpu_adapter_index,
+    AcceleratedCaptureBackend, CaptureConfig, CaptureRing, GpuAdapterCandidate, PendingGpuFrame,
     CAPTURE_RING_DEPTH,
 };
 use crate::shm::WorkerShm;
@@ -165,7 +166,34 @@ pub struct LinuxDmaBufCaptureBackend {
     pub width: u32,
     pub height: u32,
     pub pixel_format: PixelFormat,
+    drm_render_node: Option<String>,
     active: Option<ActivePaint>,
+}
+
+/// Resolves a `/dev/dri/renderD*` path matching `(render_major, render_minor)` from
+/// `VK_EXT_physical_device_drm`, so Vulkan device selection aligns with Chromium's
+/// `--render-node-override`.
+fn resolve_drm_render_node(dev_dri: &Path, major: i64, minor: i64) -> Option<String> {
+    let entries = std::fs::read_dir(dev_dri).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("renderD") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(cpath) = CString::new(path.to_string_lossy().as_bytes()) else {
+            continue;
+        };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::stat(cpath.as_ptr(), &mut st) } == 0 {
+            let dev_major = libc::major(st.st_rdev) as i64;
+            let dev_minor = libc::minor(st.st_rdev) as i64;
+            if dev_major == major && dev_minor == minor {
+                return Some(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
 }
 
 /// Required Vulkan 1.1 device extensions for DMA-BUF import with explicit DRM modifiers.
@@ -290,6 +318,13 @@ pub(crate) fn dmabuf_planes_are_disjoint(planes: &[DmaBufPlaneSpec]) -> bool {
 }
 
 impl LinuxDmaBufCaptureBackend {
+    /// Returns the `/dev/dri/renderD*` node bound to the selected Vulkan physical device (when
+    /// reported via `VK_EXT_physical_device_drm` or configured via `CEF_RS_DRM_NODE`), used to
+    /// pass `--render-node-override` to Chromium on multi-GPU Linux systems.
+    pub fn drm_render_node(&self) -> Option<&str> {
+        self.drm_render_node.as_deref()
+    }
+
     pub fn new(
         width: u32,
         height: u32,
@@ -313,12 +348,43 @@ impl LinuxDmaBufCaptureBackend {
         let app_name = CString::new("cef-rs-worker").unwrap();
         let app_info = vk::ApplicationInfo {
             p_application_name: app_name.as_ptr(),
-            application_version: vk::make_api_version(0, 0, 2, 1),
+            application_version: vk::make_api_version(0, 0, 3, 0),
             api_version: vk::API_VERSION_1_1,
             ..Default::default()
         };
+        let validation_env = std::env::var("CEF_RS_VK_VALIDATION").ok();
+        let want_validation = parse_env_truthy(validation_env.as_deref());
+        let strict_validation = parse_env_strict(validation_env.as_deref());
+        let validation_layer = c"VK_LAYER_KHRONOS_validation";
+        let mut enabled_layers: Vec<*const std::os::raw::c_char> = Vec::new();
+        if want_validation {
+            let has_validation = unsafe { entry.enumerate_instance_layer_properties() }
+                .unwrap_or_default()
+                .iter()
+                .any(|layer| {
+                    let name = unsafe { CStr::from_ptr(layer.layer_name.as_ptr()) };
+                    name == validation_layer
+                });
+            if has_validation {
+                enabled_layers.push(validation_layer.as_ptr());
+            } else if strict_validation {
+                return Err(unsupported(
+                    "CEF_RS_VK_VALIDATION=strict requested, but VK_LAYER_KHRONOS_validation is not installed",
+                ));
+            } else {
+                eprintln!(
+                    "[cef-rs-worker] LinuxDmaBuf: CEF_RS_VK_VALIDATION requested, but VK_LAYER_KHRONOS_validation is not installed; continuing without validation layer"
+                );
+            }
+        }
         let instance_info = vk::InstanceCreateInfo {
             p_application_info: &app_info,
+            enabled_layer_count: enabled_layers.len() as u32,
+            pp_enabled_layer_names: if enabled_layers.is_empty() {
+                std::ptr::null()
+            } else {
+                enabled_layers.as_ptr()
+            },
             ..Default::default()
         };
         let instance = unsafe { entry.create_instance(&instance_info, None) }
@@ -326,34 +392,75 @@ impl LinuxDmaBufCaptureBackend {
         let physicals = unsafe { instance.enumerate_physical_devices() }
             .map_err(|e| vk_err("enumerate_physical_devices", e))?;
         let required = required_extensions();
-        let mut chosen: Option<(vk::PhysicalDevice, u32)> = None;
+        let drm_props_ext = c"VK_EXT_physical_device_drm";
+        let mut eligible: Vec<(vk::PhysicalDevice, u32, Option<String>)> = Vec::new();
+        let mut candidates: Vec<GpuAdapterCandidate> = Vec::new();
         for physical in physicals {
             let exts = unsafe { instance.enumerate_device_extension_properties(physical) }
                 .unwrap_or_default();
-            let has_all = required.iter().all(|req| {
+            let has_ext = |wanted: &CStr| {
                 exts.iter().any(|e| {
                     let name = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
-                    name == *req
+                    name == wanted
                 })
-            });
-            if !has_all {
+            };
+            if !required.iter().all(|req| has_ext(req)) {
                 continue;
             }
             let families =
                 unsafe { instance.get_physical_device_queue_family_properties(physical) };
-            if let Some((idx, _)) = families.iter().enumerate().find(|(_, props)| {
+            let Some((idx, _)) = families.iter().enumerate().find(|(_, props)| {
                 props
                     .queue_flags
                     .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
-            }) {
-                chosen = Some((physical, idx as u32));
-                break;
-            }
+            }) else {
+                continue;
+            };
+            let props = unsafe { instance.get_physical_device_properties(physical) };
+            let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            let is_software = props.device_type == vk::PhysicalDeviceType::CPU;
+            let is_discrete = props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU;
+            let drm_node = if has_ext(drm_props_ext) {
+                let mut drm_props = vk::PhysicalDeviceDrmPropertiesEXT::default();
+                let mut props2 = vk::PhysicalDeviceProperties2 {
+                    p_next: (&mut drm_props as *mut vk::PhysicalDeviceDrmPropertiesEXT)
+                        .cast::<std::ffi::c_void>(),
+                    ..Default::default()
+                };
+                unsafe { instance.get_physical_device_properties2(physical, &mut props2) };
+                if drm_props.has_render != 0 {
+                    resolve_drm_render_node(dev_dri, drm_props.render_major, drm_props.render_minor)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            candidates.push(GpuAdapterCandidate {
+                name,
+                vendor_id: props.vendor_id,
+                is_discrete,
+                is_software,
+                luid: None,
+                drm_node: drm_node.clone(),
+            });
+            eligible.push((physical, idx as u32, drm_node));
         }
-        let (physical, queue_family) = chosen.ok_or_else(|| {
-            unsafe { instance.destroy_instance(None) };
-            unsupported("no GPU supports VK_KHR_external_memory_fd + DMA-BUF + DRM format modifier")
-        })?;
+        let selector = std::env::var("CEF_RS_DRM_NODE")
+            .ok()
+            .or_else(|| std::env::var("CEF_RS_GPU_ADAPTER").ok());
+        let chosen_idx = select_gpu_adapter_index(&candidates, selector.as_deref(), true);
+        let (physical, queue_family, drm_render_node) = match chosen_idx {
+            Some(idx) => eligible.swap_remove(idx),
+            None => {
+                unsafe { instance.destroy_instance(None) };
+                return Err(unsupported(
+                    "no hardware GPU supports VK_KHR_external_memory_fd + DMA-BUF + DRM format modifier (or matched CEF_RS_DRM_NODE/CEF_RS_GPU_ADAPTER)",
+                ));
+            }
+        };
         let priorities = [1.0f32];
         let queue_infos = [vk::DeviceQueueCreateInfo {
             queue_family_index: queue_family,
@@ -572,6 +679,7 @@ impl LinuxDmaBufCaptureBackend {
             width,
             height,
             pixel_format,
+            drm_render_node,
             active: None,
         })
     }

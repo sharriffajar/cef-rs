@@ -1,7 +1,7 @@
 //! Cross-platform capture backend abstraction for the CEF worker.
 //!
-//! PR 1 ships the existing CPU `OnPaint` path behind `AcceleratedCaptureBackend`; PR 2-4 add
-//! OS-specific GPU capture backends implementing the same trait.
+//! Ships `CpuOnPaintBackend` alongside OS-specific GPU accelerated capture backends
+//! (`WinD3D11CaptureBackend`, `LinuxDmaBufCaptureBackend`, `MacOsIoSurfaceCaptureBackend`).
 
 use crate::shm::WorkerShm;
 pub use cef_rs_core::CaptureConfig;
@@ -38,7 +38,134 @@ impl PendingGpuFrame {
     }
 }
 
-/// Abstract capture backend contract shared by CPU OnPaint and future GPU capture backends.
+/// Normalized GPU adapter candidate metadata used for deterministic multi-GPU selection across
+/// Windows DXGI and Linux Vulkan/DRM capture backends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct GpuAdapterCandidate {
+    pub name: String,
+    pub vendor_id: u32,
+    pub is_discrete: bool,
+    pub is_software: bool,
+    pub luid: Option<(i32, u32)>,
+    pub drm_node: Option<String>,
+}
+
+/// Formats a Windows `LUID` into Chromium's `--use-adapter-luid=<HighPart>,<LowPart>` value.
+#[allow(dead_code)]
+pub fn format_adapter_luid_switch(high: i32, low: u32) -> String {
+    format!("{high},{low}")
+}
+
+/// Parses an environment flag such as `CEF_RS_VK_VALIDATION` or `CEF_RS_D3D11_DEBUG`.
+#[allow(dead_code)]
+pub fn parse_env_truthy(raw: Option<&str>) -> bool {
+    raw.map(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on" | "strict"
+        )
+    })
+    .unwrap_or(false)
+}
+
+#[allow(dead_code)]
+pub fn parse_env_strict(raw: Option<&str>) -> bool {
+    raw.map(|v| v.trim().eq_ignore_ascii_case("strict"))
+        .unwrap_or(false)
+}
+
+fn matches_adapter_selector(idx: usize, candidate: &GpuAdapterCandidate, selector: &str) -> bool {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(wanted_idx) = trimmed.parse::<usize>() {
+        if wanted_idx == idx {
+            return true;
+        }
+    }
+    if let Some((high, low)) = candidate.luid {
+        let comma = format!("{high},{low}");
+        let colon = format!("{high}:{low}");
+        if trimmed == comma || trimmed == colon {
+            return true;
+        }
+        let combined = ((high as u64) << 32) | (low as u64);
+        if let Some(hex) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
+            if u64::from_str_radix(hex, 16).ok() == Some(combined) {
+                return true;
+            }
+        }
+    }
+    if let Some(node) = &candidate.drm_node {
+        if node == trimmed || node.ends_with(&format!("/{trimmed}")) {
+            return true;
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if candidate.name.to_ascii_lowercase().contains(&lower) {
+        return true;
+    }
+    match lower.as_str() {
+        "nvidia" => candidate.vendor_id == 0x10de,
+        "amd" | "radeon" => candidate.vendor_id == 0x1002,
+        "intel" => candidate.vendor_id == 0x8086,
+        _ => false,
+    }
+}
+
+/// Selects the best GPU adapter index from `candidates`, honoring an explicit `selector`
+/// (`CEF_RS_GPU_ADAPTER` or `CEF_RS_DRM_NODE`: index, `<high>,<low>` LUID, `/dev/dri/renderD*`,
+/// or vendor/name substring). Software adapters are skipped unless explicitly selected.
+/// When `prefer_discrete` is true (Linux Vulkan), discrete GPUs rank ahead of integrated GPUs;
+/// when false (Windows DXGI), DXGI's OS primary-adapter order is preserved by default.
+#[allow(dead_code)]
+pub fn select_gpu_adapter_index(
+    candidates: &[GpuAdapterCandidate],
+    selector: Option<&str>,
+    prefer_discrete: bool,
+) -> Option<usize> {
+    if candidates.is_empty() {
+        return None;
+    }
+    if let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) {
+        // Prefer hardware matches first; fall back to software only if explicitly named.
+        if let Some(idx) = candidates
+            .iter()
+            .enumerate()
+            .find(|(idx, c)| !c.is_software && matches_adapter_selector(*idx, c, sel))
+            .map(|(idx, _)| idx)
+        {
+            return Some(idx);
+        }
+        return candidates
+            .iter()
+            .enumerate()
+            .find(|(idx, c)| matches_adapter_selector(*idx, c, sel))
+            .map(|(idx, _)| idx);
+    }
+    if prefer_discrete {
+        if let Some(idx) = candidates
+            .iter()
+            .enumerate()
+            .find(|(_, c)| !c.is_software && c.is_discrete)
+            .map(|(idx, _)| idx)
+        {
+            return Some(idx);
+        }
+    }
+    candidates
+        .iter()
+        .enumerate()
+        .find(|(_, c)| !c.is_software)
+        .map(|(idx, _)| idx)
+}
+
+/// Abstract capture backend contract shared by CPU OnPaint and OS GPU capture backends.
 pub trait AcceleratedCaptureBackend: Send {
     /// Backend name advertised in `ActiveCaptureCaps.backend`.
     fn name(&self) -> &'static str;
@@ -410,6 +537,72 @@ pub fn pack_rgba_to_shm(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_adapter_selection_honors_selector_luid_drm_node_and_skips_software() {
+        let candidates = vec![
+            GpuAdapterCandidate {
+                name: "llvmpipe (LLVM 17)".to_string(),
+                vendor_id: 0x10005,
+                is_discrete: false,
+                is_software: true,
+                luid: None,
+                drm_node: None,
+            },
+            GpuAdapterCandidate {
+                name: "Intel(R) Iris(R) Xe Graphics".to_string(),
+                vendor_id: 0x8086,
+                is_discrete: false,
+                is_software: false,
+                luid: Some((0, 40123)),
+                drm_node: Some("/dev/dri/renderD128".to_string()),
+            },
+            GpuAdapterCandidate {
+                name: "NVIDIA GeForce RTX 4060".to_string(),
+                vendor_id: 0x10de,
+                is_discrete: true,
+                is_software: false,
+                luid: Some((0, 55839)),
+                drm_node: Some("/dev/dri/renderD129".to_string()),
+            },
+        ];
+
+        // Default with prefer_discrete=false preserves DXGI primary order while skipping software.
+        assert_eq!(select_gpu_adapter_index(&candidates, None, false), Some(1));
+        // Default with prefer_discrete=true picks the discrete GPU on multi-GPU Linux hosts.
+        assert_eq!(select_gpu_adapter_index(&candidates, None, true), Some(2));
+        // Explicit selectors: LUID, DRM render node, vendor keyword, index.
+        assert_eq!(
+            select_gpu_adapter_index(&candidates, Some("0,55839"), false),
+            Some(2)
+        );
+        assert_eq!(
+            select_gpu_adapter_index(&candidates, Some("/dev/dri/renderD128"), true),
+            Some(1)
+        );
+        assert_eq!(
+            select_gpu_adapter_index(&candidates, Some("renderD129"), false),
+            Some(2)
+        );
+        assert_eq!(
+            select_gpu_adapter_index(&candidates, Some("intel"), true),
+            Some(1)
+        );
+        assert_eq!(
+            select_gpu_adapter_index(&candidates, Some("nvidia"), false),
+            Some(2)
+        );
+        assert_eq!(
+            select_gpu_adapter_index(&candidates, Some("1"), true),
+            Some(1)
+        );
+        // Unknown explicit selector returns None instead of silently picking the wrong GPU.
+        assert_eq!(
+            select_gpu_adapter_index(&candidates, Some("nonexistent-gpu"), true),
+            None
+        );
+        assert_eq!(format_adapter_luid_switch(0, 55839), "0,55839");
+    }
 
     #[test]
     fn straight_alpha_lut_accuracy_covers_all_256_alpha_levels() {
