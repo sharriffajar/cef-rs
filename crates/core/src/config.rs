@@ -21,13 +21,14 @@ pub fn default_workers() -> usize {
 }
 
 /// Backend-aware default worker count: CPU rendering scales to ~75% of logical cores (capped at 9
-/// to stay below L3 cache thrashing), while GPU backends keep the half-core heuristic.
+/// to stay below L3 cache thrashing), while GPU backends scale up to 12 logical workers across
+/// multi-process GPU pools.
 pub fn default_workers_for_backend(backend: RenderBackend) -> usize {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
     if backend.is_gpu() {
-        (cores / 2).max(1)
+        cores.clamp(1, 12)
     } else {
         ((cores * 3) / 4).clamp(
             CPU_SWIFTSHADER_MIN_WORKERS,

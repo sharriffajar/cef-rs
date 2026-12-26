@@ -782,7 +782,11 @@ pub mod cef_platform {
         if has_dri || has_nvidia {
             backends.push("gpu-egl".to_string());
         }
-        let recommended = if has_gpu {
+        let recommended = if has_nvidia && !has_dri && !has_dxg {
+            // Headless NVIDIA containers expose /dev/nvidia* without /dev/dri
+            // render nodes or Vulkan WSI extensions; EGL via GLVND works reliably.
+            "gpu-egl".to_string()
+        } else if has_gpu {
             "gpu-vulkan".to_string()
         } else {
             "cpu-swiftshader".to_string()

@@ -1,6 +1,6 @@
 use cef_rs_core::{
-    default_workers, EncoderPreset, EncodingConfig, ErrorCode, PreviewJob, ProgressEvent,
-    RenderBackend, RenderJob, SecurityPolicy, StructuredError,
+    default_workers_for_backend, EncoderPreset, EncodingConfig, ErrorCode, PreviewJob,
+    ProgressEvent, RenderBackend, RenderJob, SecurityPolicy, StructuredError,
 };
 use cef_rs_mcp::{run_mcp_stdio_server, McpServerConfig};
 use cef_rs_runtime::{
@@ -404,7 +404,7 @@ pub fn dispatch(cli: Cli) -> u8 {
                 backend,
                 output_path: output,
                 audio_path: audio,
-                workers: workers.unwrap_or_else(default_workers),
+                workers: workers.unwrap_or_else(|| default_workers_for_backend(backend)),
                 encoding: EncodingConfig { crf, preset },
                 frame_timeout_ms,
                 overwrite,

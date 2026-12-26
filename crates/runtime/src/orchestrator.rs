@@ -720,6 +720,7 @@ pub fn run_render_job_with_capture(
     cancel: Arc<CancellationHandle>,
     on_progress: Option<ProgressCallback>,
 ) -> RenderResult<RenderSummary> {
+    let capture = crate::chunked_render::resolve_effective_capture(job.backend, capture);
     if crate::chunked_render::should_use_chunked_render(job, &capture) {
         return crate::chunked_render::run_chunked_render_job(
             ctx,
