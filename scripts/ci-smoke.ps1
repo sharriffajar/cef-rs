@@ -90,6 +90,19 @@ try {
     $m1 = (Get-FileHash -Algorithm SHA256 (Join-Path $WorkDir "run1.framemd5")).Hash
     $m2 = (Get-FileHash -Algorithm SHA256 (Join-Path $WorkDir "run2.framemd5")).Hash
     if ($m1 -ne $m2) {
+        $l1 = @(Get-Content (Join-Path $WorkDir "run1.framemd5"))
+        $l2 = @(Get-Content (Join-Path $WorkDir "run2.framemd5"))
+        $diffs = @()
+        $maxLen = [Math]::Max($l1.Count, $l2.Count)
+        for ($i = 0; $i -lt $maxLen; $i++) {
+            $a = if ($i -lt $l1.Count) { $l1[$i] } else { "<missing>" }
+            $b = if ($i -lt $l2.Count) { $l2[$i] } else { "<missing>" }
+            if ($a -ne $b) { $diffs += "frame ${i}: $a != $b" }
+        }
+        $ssim = (& ffmpeg -hide_banner -i (Join-Path $WorkDir "run1.mp4") -i (Join-Path $WorkDir "run2.mp4") -lavfi "ssim" -f null - 2>&1) | Select-String "SSIM"
+        Write-Host "framemd5 diffs ($($diffs.Count)/$maxLen):"
+        $diffs | ForEach-Object { Write-Host "  $_" }
+        if ($ssim) { Write-Host "SSIM: $ssim" }
         throw "Decoded MP4 framemd5 mismatch across runs: $m1 vs $m2"
     }
 
