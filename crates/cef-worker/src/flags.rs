@@ -203,6 +203,27 @@ pub fn chromium_switches_for_backend(
     switches
 }
 
+/// Builds optional Chromium multi-GPU adapter pinning switches (`--use-adapter-luid` on Windows,
+/// `--render-node-override` on Linux) from the active capture backend selection or explicit env
+/// overrides so Chromium's GPU process and capture backend stay aligned on the same GPU.
+pub fn gpu_adapter_switches_for_backend(
+    backend: RenderBackend,
+    adapter_luid: Option<&str>,
+    drm_render_node: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    if !backend.is_gpu() {
+        return Vec::new();
+    }
+    let mut switches = Vec::new();
+    if let Some(luid) = adapter_luid.map(str::trim).filter(|s| !s.is_empty()) {
+        switches.push(("use-adapter-luid", luid.to_string()));
+    }
+    if let Some(node) = drm_render_node.map(str::trim).filter(|s| !s.is_empty()) {
+        switches.push(("render-node-override", node.to_string()));
+    }
+    switches
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,5 +318,25 @@ mod gpu_flag_audit_tests {
             .any(|(k, v)| *k == "use-angle" && *v == Some("d3d11")));
         assert!(d3d11.iter().any(|(k, _)| *k == "ignore-gpu-blocklist"));
         assert!(d3d11.iter().any(|(k, _)| *k == "enable-gpu-rasterization"));
+
+        // Adapter alignment switches are emitted for GPU backends only.
+        assert_eq!(
+            gpu_adapter_switches_for_backend(RenderBackend::GpuD3d11, Some("0,55839"), None),
+            vec![("use-adapter-luid", "0,55839".to_string())]
+        );
+        assert_eq!(
+            gpu_adapter_switches_for_backend(
+                RenderBackend::GpuVulkan,
+                None,
+                Some("/dev/dri/renderD129")
+            ),
+            vec![("render-node-override", "/dev/dri/renderD129".to_string())]
+        );
+        assert!(gpu_adapter_switches_for_backend(
+            RenderBackend::CpuSwiftShader,
+            Some("0,55839"),
+            Some("/dev/dri/renderD129")
+        )
+        .is_empty());
     }
 }

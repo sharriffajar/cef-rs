@@ -196,27 +196,51 @@ pub fn candidate_hw_encoders(preference: HwEncoderPreference) -> Vec<HwEncoder> 
     candidate_hw_encoders_for_gpu_strings(current_encoder_os(), preference, &[])
 }
 
+/// Filters DXGI adapter descriptions, dropping software renderers (such as Microsoft Basic
+/// Render Driver) and deduplicating names while preserving DXGI primary-adapter order.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn filter_dxgi_adapter_names(entries: &[(String, bool)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, is_software) in entries {
+        if *is_software {
+            continue;
+        }
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 fn detect_gpu_vendor_strings_uncached() -> Vec<String> {
     #[cfg(target_os = "windows")]
     {
-        let output = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "(Get-CimInstance Win32_VideoController).Name",
-            ])
-            .output();
-        if let Ok(output) = output {
-            if output.status.success() {
-                return String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
-                    .map(str::to_string)
-                    .collect();
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+        };
+        let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+            return Vec::new();
+        };
+        let mut raw = Vec::new();
+        let mut idx = 0u32;
+        while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
+            idx = idx.saturating_add(1);
+            if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+                let end = desc
+                    .Description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(desc.Description.len());
+                let name = String::from_utf16_lossy(&desc.Description[..end]);
+                let is_software = (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
+                raw.push((name, is_software));
             }
         }
-        Vec::new()
+        filter_dxgi_adapter_names(&raw)
     }
     #[cfg(target_os = "macos")]
     {
@@ -254,9 +278,10 @@ fn detect_gpu_vendor_strings_uncached() -> Vec<String> {
     }
 }
 
-/// Detected GPU vendor/name strings for this host, cached once per process. On Windows this uses
-/// `Win32_VideoController` via PowerShell (e.g. `AMD Radeon 610M`), on macOS it reports the Apple
-/// Silicon Metal GPU, and on Linux it maps DRM PCI vendor IDs plus `/dev/nvidia0`.
+/// Detected GPU vendor/name strings for this host, cached once per process. On Windows this
+/// enumerates hardware DXGI adapters natively via `IDXGIFactory1::EnumAdapters1` (excluding
+/// software renderers), on macOS it reports the Apple Silicon Metal GPU, and on Linux it maps
+/// DRM PCI vendor IDs plus `/dev/nvidia0`.
 pub fn detect_gpu_vendor_strings() -> &'static [String] {
     static GPU_VENDOR_STRINGS: OnceLock<Vec<String>> = OnceLock::new();
     GPU_VENDOR_STRINGS.get_or_init(detect_gpu_vendor_strings_uncached)
@@ -1503,6 +1528,24 @@ mod tests {
         });
         assert_eq!(off, None);
         assert!(probed.is_empty(), "off must not probe any encoder");
+    }
+
+    #[test]
+    fn filter_dxgi_adapter_names_drops_software_and_deduplicates_preserving_order() {
+        let entries = vec![
+            ("NVIDIA GeForce RTX 4060".to_string(), false),
+            ("Microsoft Basic Render Driver".to_string(), true),
+            ("  AMD Radeon(TM) Graphics  ".to_string(), false),
+            ("NVIDIA GeForce RTX 4060".to_string(), false),
+            ("   ".to_string(), false),
+        ];
+        assert_eq!(
+            filter_dxgi_adapter_names(&entries),
+            vec![
+                "NVIDIA GeForce RTX 4060".to_string(),
+                "AMD Radeon(TM) Graphics".to_string(),
+            ]
+        );
     }
 
     #[test]

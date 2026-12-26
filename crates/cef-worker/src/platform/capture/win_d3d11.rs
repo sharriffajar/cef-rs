@@ -4,8 +4,10 @@
 #![cfg(target_os = "windows")]
 
 use super::{
-    decode_dxgi_sentinel_bgra, finalize_capture_slot, pack_bgra_to_shm, pack_nv12_to_shm,
-    AcceleratedCaptureBackend, CaptureConfig, CaptureRing, PendingGpuFrame, CAPTURE_RING_DEPTH,
+    decode_dxgi_sentinel_bgra, finalize_capture_slot, format_adapter_luid_switch, pack_bgra_to_shm,
+    pack_nv12_to_shm, parse_env_strict, parse_env_truthy, select_gpu_adapter_index,
+    AcceleratedCaptureBackend, CaptureConfig, CaptureRing, GpuAdapterCandidate, PendingGpuFrame,
+    CAPTURE_RING_DEPTH,
 };
 use crate::shm::WorkerShm;
 use cef_rs_core::{AlphaMode, ErrorCode, PixelFormat, RenderResult, StructuredError};
@@ -16,16 +18,17 @@ use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Foundation::{HANDLE, HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0,
+    D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11Device1, ID3D11DeviceContext, ID3D11Query,
     ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
     ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
-    D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG, D3D11_CREATE_DEVICE_FLAG,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_QUERY_DESC,
+    D3D11_QUERY_EVENT, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
@@ -35,6 +38,9 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
 };
 
 fn win_err(code: ErrorCode, context: &str, err: impl std::fmt::Display) -> StructuredError {
@@ -154,12 +160,74 @@ pub struct WinD3D11CaptureBackend {
     pub pixel_format: PixelFormat,
     pub transparent: bool,
     pub stale_discards: Arc<Mutex<u64>>,
+    adapter_luid: Option<(i32, u32)>,
     active: Option<ActivePaint>,
+}
+
+fn select_dxgi_hardware_adapter() -> RenderResult<Option<(IDXGIAdapter, (i32, u32))>> {
+    let selector = std::env::var("CEF_RS_GPU_ADAPTER")
+        .ok()
+        .or_else(|| std::env::var("CEF_RS_ADAPTER_LUID").ok());
+    let factory = match unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
+        Ok(f) => f,
+        Err(_) => return Ok(None),
+    };
+    let mut adapters = Vec::new();
+    let mut candidates = Vec::new();
+    let mut idx = 0u32;
+    while let Ok(adapter1) = unsafe { factory.EnumAdapters1(idx) } {
+        idx = idx.saturating_add(1);
+        let Ok(desc) = (unsafe { adapter1.GetDesc1() }) else {
+            continue;
+        };
+        let end = desc
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end])
+            .trim()
+            .to_string();
+        let is_software = (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
+        let luid = (desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
+        candidates.push(GpuAdapterCandidate {
+            name,
+            vendor_id: desc.VendorId,
+            is_discrete: desc.DedicatedVideoMemory > 0 && !is_software,
+            is_software,
+            luid: Some(luid),
+            drm_node: None,
+        });
+        adapters.push((adapter1, luid));
+    }
+    let Some(chosen_idx) = select_gpu_adapter_index(&candidates, selector.as_deref(), false) else {
+        if let Some(sel) = selector.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Err(StructuredError::new(
+                ErrorCode::InvalidArguments,
+                format!("WinD3D11: no DXGI adapter matched CEF_RS_GPU_ADAPTER='{sel}'."),
+                "Pass a valid adapter index, vendor name, or '<HighPart>,<LowPart>' LUID.",
+                false,
+            ));
+        }
+        return Ok(None);
+    };
+    let (adapter1, luid) = adapters.swap_remove(chosen_idx);
+    let adapter: IDXGIAdapter = adapter1
+        .cast()
+        .map_err(|e| win_err(ErrorCode::InternalError, "QueryInterface(IDXGIAdapter)", e))?;
+    Ok(Some((adapter, luid)))
 }
 
 impl WinD3D11CaptureBackend {
     pub fn new(width: u32, height: u32, pixel_format: PixelFormat, fps: u32) -> RenderResult<Self> {
         Self::new_with_driver(width, height, pixel_format, fps, D3D_DRIVER_TYPE_HARDWARE)
+    }
+
+    /// Chromium `--use-adapter-luid=<HighPart>,<LowPart>` value for the selected hardware adapter
+    /// so Chromium's GPU process and `WinD3D11CaptureBackend` stay pinned to the exact same GPU.
+    pub fn adapter_luid_switch(&self) -> Option<String> {
+        self.adapter_luid
+            .map(|(high, low)| format_adapter_luid_switch(high, low))
     }
 
     fn new_with_driver(
@@ -177,26 +245,59 @@ impl WinD3D11CaptureBackend {
                 false,
             ));
         }
-        let flags = D3D11_CREATE_DEVICE_FLAG(
+        let (selected_adapter, adapter_luid, effective_driver) =
+            if driver == D3D_DRIVER_TYPE_HARDWARE {
+                match select_dxgi_hardware_adapter()? {
+                    Some((adapter, luid)) => (Some(adapter), Some(luid), D3D_DRIVER_TYPE_UNKNOWN),
+                    None => (None, None, driver),
+                }
+            } else {
+                (None, None, driver)
+            };
+        let base_flags = D3D11_CREATE_DEVICE_FLAG(
             D3D11_CREATE_DEVICE_BGRA_SUPPORT.0 | D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0,
         );
+        let d3d11_debug_env = std::env::var("CEF_RS_D3D11_DEBUG").ok();
+        let want_debug = parse_env_truthy(d3d11_debug_env.as_deref());
+        let strict_debug = parse_env_strict(d3d11_debug_env.as_deref());
         let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
-        unsafe {
+        let create_with = |flags: D3D11_CREATE_DEVICE_FLAG,
+                           dev: &mut Option<ID3D11Device>,
+                           ctx: &mut Option<ID3D11DeviceContext>| unsafe {
             D3D11CreateDevice(
-                None,
-                driver,
+                selected_adapter.as_ref(),
+                effective_driver,
                 HMODULE(std::ptr::null_mut()),
                 flags,
                 Some(&levels),
                 D3D11_SDK_VERSION,
-                Some(&mut device),
+                Some(dev),
                 None,
-                Some(&mut context),
+                Some(ctx),
             )
+        };
+        if want_debug {
+            let debug_flags = D3D11_CREATE_DEVICE_FLAG(base_flags.0 | D3D11_CREATE_DEVICE_DEBUG.0);
+            if let Err(err) = create_with(debug_flags, &mut device, &mut context) {
+                if strict_debug {
+                    return Err(win_err(
+                        ErrorCode::InternalError,
+                        "D3D11CreateDevice(DEBUG)",
+                        err,
+                    ));
+                }
+                eprintln!(
+                    "[cef-rs-worker] WinD3D11: CEF_RS_D3D11_DEBUG requested but D3D11 SDK Layers unavailable ({err}); retrying without debug layer"
+                );
+                create_with(base_flags, &mut device, &mut context)
+                    .map_err(|e| win_err(ErrorCode::InternalError, "D3D11CreateDevice", e))?;
+            }
+        } else {
+            create_with(base_flags, &mut device, &mut context)
+                .map_err(|e| win_err(ErrorCode::InternalError, "D3D11CreateDevice", e))?;
         }
-        .map_err(|e| win_err(ErrorCode::InternalError, "D3D11CreateDevice", e))?;
         let device = device.ok_or_else(|| {
             StructuredError::new(
                 ErrorCode::InternalError,
@@ -405,6 +506,7 @@ impl WinD3D11CaptureBackend {
             pixel_format,
             transparent,
             stale_discards,
+            adapter_luid,
             active: None,
         })
     }

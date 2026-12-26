@@ -2,9 +2,68 @@ use crate::platform;
 use cef_rs_core::{ErrorCode, StructuredError};
 use cef_rs_encoder::{detected_hw_encoder_name, probe_hw_encoder, HwEncoder};
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::thread;
+use std::time::{Duration, Instant};
+
+pub(crate) const DOCTOR_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Spawns a diagnostic subprocess with a hard wall-clock deadline, draining stdout/stderr
+/// concurrently to avoid pipe-buffer deadlocks and killing + reaping the child on expiry.
+pub(crate) fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut reader) = stdout_pipe {
+            let _ = reader.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut reader) = stderr_pipe {
+            let _ = reader.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let mut poll = Duration::from_millis(2);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(poll);
+                poll = (poll * 2).min(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    status.map(|status| Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoctorReport {
@@ -171,10 +230,9 @@ where
 fn probe_ffmpeg() -> (Option<String>, bool, bool) {
     let (version, encoders) = thread::scope(|scope| {
         let version = scope.spawn(|| {
-            Command::new("ffmpeg")
-                .arg("-version")
-                .output()
-                .ok()
+            let mut cmd = Command::new("ffmpeg");
+            cmd.arg("-version");
+            run_command_with_timeout(&mut cmd, DOCTOR_PROBE_TIMEOUT)
                 .filter(|o| o.status.success())
                 .and_then(|o| {
                     String::from_utf8_lossy(&o.stdout)
@@ -184,10 +242,9 @@ fn probe_ffmpeg() -> (Option<String>, bool, bool) {
                 })
         });
         let encoders = scope.spawn(|| {
-            Command::new("ffmpeg")
-                .args(["-hide_banner", "-encoders"])
-                .output()
-                .ok()
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args(["-hide_banner", "-encoders"]);
+            run_command_with_timeout(&mut cmd, DOCTOR_PROBE_TIMEOUT)
                 .filter(|o| o.status.success())
                 .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
                 .unwrap_or_default()
@@ -227,7 +284,7 @@ fn probe_worker_cef_version(worker: &Path, cef_dir: &Path) -> Option<String> {
     let mut cmd = Command::new(worker);
     cmd.args(["--mode", "probe", "--cef-dir"]).arg(cef_dir);
     platform::cef_env::configure_cef_env(&mut cmd, cef_dir);
-    let output = cmd.output().ok()?;
+    let output = run_command_with_timeout(&mut cmd, DOCTOR_PROBE_TIMEOUT)?;
     if !output.status.success() {
         return None;
     }
@@ -333,6 +390,28 @@ mod tests {
         ]));
         assert!(!has_nvidia_gpu(&["Intel(R) UHD Graphics".to_string()]));
         assert!(!has_nvidia_gpu(&[]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_with_timeout_kills_and_reaps_hung_probe() {
+        let started = Instant::now();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exec sleep 30"]);
+        let out = run_command_with_timeout(&mut cmd, Duration::from_millis(120));
+        assert!(out.is_none(), "hung probe should time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "hung probe exceeded bounded timeout: {:?}",
+            started.elapsed()
+        );
+
+        let mut ok_cmd = Command::new("sh");
+        ok_cmd.args(["-c", "printf 'ok'"]);
+        let out = run_command_with_timeout(&mut ok_cmd, Duration::from_secs(2))
+            .expect("fast command should succeed");
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"ok");
     }
 
     #[test]

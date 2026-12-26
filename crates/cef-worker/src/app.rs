@@ -16,6 +16,7 @@ wrap_app! {
         backend: RenderBackend,
         bridge_mode: BridgeMode,
         pump_signal: Arc<PumpSignal>,
+        extra_switches: Vec<(&'static str, String)>,
     }
 
     impl App {
@@ -30,6 +31,11 @@ wrap_app! {
                     }
                     None => cmd.append_switch(Some(&key)),
                 }
+            }
+            for (name, value) in &self.extra_switches {
+                let key = CefString::from(*name);
+                let val_str = CefString::from(value.as_str());
+                cmd.append_switch_with_value(Some(&key), Some(&val_str));
             }
         }
 

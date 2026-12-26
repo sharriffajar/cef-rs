@@ -710,11 +710,13 @@ pub mod cef_platform {
     pub fn missing_shared_libs(_target: &Path, _cef_dir: &Path) -> Vec<String> {
         #[cfg(target_os = "linux")]
         {
-            let Ok(output) = Command::new("ldd")
-                .arg(_target)
-                .env("LD_LIBRARY_PATH", prepend_ld_library_path(_cef_dir))
-                .output()
-            else {
+            let mut cmd = Command::new("ldd");
+            cmd.arg(_target)
+                .env("LD_LIBRARY_PATH", prepend_ld_library_path(_cef_dir));
+            let Some(output) = crate::doctor::run_command_with_timeout(
+                &mut cmd,
+                crate::doctor::DOCTOR_PROBE_TIMEOUT,
+            ) else {
                 return Vec::new();
             };
             String::from_utf8_lossy(&output.stdout)
