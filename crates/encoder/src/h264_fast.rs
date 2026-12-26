@@ -2161,7 +2161,9 @@ impl FastH264Encoder {
 
         // 1. Forward 4x4 DCT + AC quantization across all 16 luma blocks.
         let mut dc_block = [0i32; 16]; // raster (4x4) of sub-block DCs
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut strip_levels = [[0i16; 64]; 4];
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut strip_nnz = [[0u8; 4]; 4];
         let mut ac_levels_scalar = [[0i16; 16]; 16];
         let mut ac_deq_scalar = [[0i32; 16]; 16];
@@ -2498,7 +2500,9 @@ impl FastH264Encoder {
         let y0 = mb_y * 16;
         let use_avx2 = self.has_avx2;
 
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut strip_levels = [[0i16; 64]; 4];
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut strip_nnz = [[0u8; 4]; 4];
         let mut y_levels_scalar = [[0i16; 16]; 16];
         let mut y_deq_scalar = [[0i32; 16]; 16];
@@ -2799,7 +2803,7 @@ fn encode_reconstruct_chroma_plane(
     is_intra: bool,
     use_avx2: bool,
     dc_out: &mut [i16; 4],
-    ac_strip_out: &mut [i16; 64],
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))] ac_strip_out: &mut [i16; 64],
     ac_levels: &mut [[i16; 16]; 4],
     ac_nnz: &mut [u8; 4],
 ) -> (bool, bool) {
@@ -2808,7 +2812,9 @@ fn encode_reconstruct_chroma_plane(
     let mut dc_raw = [0i32; 4];
     let mut ac_deq = [[0i32; 16]; 4];
     let mut has_ac = false;
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut, unused_variables))]
     let mut cur_strip = [0u8; 64];
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut, unused_variables))]
     let mut pred_strip = [0u8; 64];
 
     #[cfg(target_arch = "x86_64")]
