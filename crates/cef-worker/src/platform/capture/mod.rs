@@ -359,7 +359,10 @@ pub fn decode_sentinel_pixel(pixel: [u8; 4], pix_fmt: PixelFormat) -> Option<u32
 }
 
 /// Packs pitched RGBA staging rows into tightly packed BGRA for SHM/FFmpeg.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
 pub fn pack_rgba_to_shm(
     src: &[u8],
     width: u32,
@@ -384,20 +387,10 @@ pub fn pack_rgba_to_shm(
     for y in 0..height as usize {
         let src_row = &src[y * row_pitch..y * row_pitch + row_bytes];
         let dst_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
-        let mut straight = vec![0u8; row_bytes];
         if unpremultiply {
-            unpremultiply_bgra_to_rgba(src_row, &mut straight);
-            for (s, d) in straight
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
-            {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = s[3];
-            }
+            // Channel-0 <-> Channel-2 swizzle is an involution, so `unpremultiply_bgra_to_rgba`
+            // converts premultiplied RGBA directly into straight BGRA in one zero-alloc pass.
+            unpremultiply_bgra_to_rgba(src_row, dst_row);
         } else {
             for (s, d) in src_row
                 .as_chunks::<4>()
@@ -569,5 +562,34 @@ mod tests {
             255,
         ];
         assert_eq!(decode_sentinel_pixel(bgra, PixelFormat::Bgra8), Some(token));
+    }
+
+    #[test]
+    fn pack_rgba_to_shm_preserves_distinct_rgb_channels_with_and_without_unpremultiply() {
+        // 2x2 RGBA with row_pitch=12 (4 padding bytes/row) and distinct R,G,B values so any
+        // accidental double-swap of Red and Blue fails immediately.
+        let mut src = vec![0xEEu8; 12 * 2];
+        // Row 0: premultiplied RGBA (R=128, G=64, B=32, A=128) -> straight BGRA (B=64, G=128, R=255, A=128)
+        src[0..4].copy_from_slice(&[128, 64, 32, 128]);
+        // Row 0 col 1: opaque RGBA (R=10, G=20, B=30, A=255) -> BGRA (B=30, G=20, R=10, A=255)
+        src[4..8].copy_from_slice(&[10, 20, 30, 255]);
+        // Row 1 col 0: transparent RGBA (R=99, G=88, B=77, A=0) -> straight BGRA (0, 0, 0, 0)
+        src[12..16].copy_from_slice(&[99, 88, 77, 0]);
+        // Row 1 col 1: opaque RGBA (R=200, G=100, B=50, A=255) -> BGRA (B=50, G=100, R=200, A=255)
+        src[16..20].copy_from_slice(&[200, 100, 50, 255]);
+
+        let mut straight_bgra = vec![0u8; 2 * 2 * 4];
+        pack_rgba_to_shm(&src, 2, 2, 12, &mut straight_bgra, true).unwrap();
+        assert_eq!(&straight_bgra[0..4], &[64, 128, 255, 128]);
+        assert_eq!(&straight_bgra[4..8], &[30, 20, 10, 255]);
+        assert_eq!(&straight_bgra[8..12], &[0, 0, 0, 0]);
+        assert_eq!(&straight_bgra[12..16], &[50, 100, 200, 255]);
+
+        let mut premul_bgra = vec![0u8; 2 * 2 * 4];
+        pack_rgba_to_shm(&src, 2, 2, 12, &mut premul_bgra, false).unwrap();
+        assert_eq!(&premul_bgra[0..4], &[32, 64, 128, 128]);
+        assert_eq!(&premul_bgra[4..8], &[30, 20, 10, 255]);
+        assert_eq!(&premul_bgra[8..12], &[77, 88, 99, 0]);
+        assert_eq!(&premul_bgra[12..16], &[50, 100, 200, 255]);
     }
 }

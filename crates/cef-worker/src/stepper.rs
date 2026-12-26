@@ -4,7 +4,8 @@ use crate::platform::capture::{
 };
 use crate::shm::WorkerShm;
 use cef_rs_core::{
-    AlphaMode, CaptureConfig, ErrorCode, FrameSink, JsConsoleBuffer, StructuredError, WorkerMessage,
+    AlphaMode, CaptureConfig, CaptureMode, ErrorCode, FrameSink, JsConsoleBuffer, StructuredError,
+    WorkerMessage,
 };
 use std::collections::VecDeque;
 use std::io::Write;
@@ -335,6 +336,7 @@ pub struct FrameStepper {
     pub retry_count: u32,
     pub stale_paint_drops: u64,
     pub stale_paint_fast_retries: u32,
+    pub pending_accelerated_retry: bool,
     pub last_retry_at: Instant,
     pub state_entered_at: Instant,
     pub started_at: Instant,
@@ -386,6 +388,7 @@ impl FrameStepper {
             retry_count: 0,
             stale_paint_drops: 0,
             stale_paint_fast_retries: 0,
+            pending_accelerated_retry: false,
             last_retry_at: now,
             state_entered_at: now,
             started_at: now,
@@ -404,21 +407,30 @@ impl FrameStepper {
         self.capture_config = capture_config;
     }
 
-    /// Returns `(frame, shm_slot)` while awaiting an OnAcceleratedPaint frame.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pub fn pending_accelerated_paint(&self) -> Option<(u32, usize)> {
+    /// Returns `(tab_id, frame, shm_slot)` while awaiting an OnAcceleratedPaint frame.
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos")),
+        allow(dead_code)
+    )]
+    pub fn pending_accelerated_paint(&self) -> Option<(usize, u32, usize)> {
         match self.state {
-            StepperState::AwaitingPaint { frame, slot_id } => Some((frame, slot_id)),
+            StepperState::AwaitingPaint { frame, slot_id } => Some((self.tab_id, frame, slot_id)),
             _ => None,
         }
     }
 
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos")),
+        allow(dead_code)
+    )]
     pub fn notify_accelerated_sentinel_verified(&self) {
         self.pump_signal.schedule_work(0);
     }
 
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos")),
+        allow(dead_code)
+    )]
     pub fn complete_accelerated_frame(&mut self, frame: u32, slot_id: usize) {
         if self.state != (StepperState::AwaitingPaint { frame, slot_id }) {
             return;
@@ -432,10 +444,45 @@ impl FrameStepper {
         });
     }
 
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pub fn on_accelerated_stale(&mut self, _frame: u32) {
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos")),
+        allow(dead_code)
+    )]
+    pub fn on_accelerated_stale(&mut self, frame: u32) {
         self.stale_paint_drops += 1;
+        if matches!(self.state, StepperState::AwaitingPaint { frame: cur, .. } if cur == frame)
+            && self.stale_paint_fast_retries < MAX_STALE_PAINT_FAST_RETRIES
+        {
+            self.stale_paint_fast_retries += 1;
+            self.pending_accelerated_retry = true;
+        }
         self.pump_signal.schedule_work(0);
+    }
+
+    /// Handles a synchronous `submit_accelerated_paint` error on `TID_UI`.
+    ///
+    /// Always logs the failure to stderr (never silent). In strict `--capture-mode gpu`, or if
+    /// accelerated capture already succeeded on an earlier frame (`frame_counter > 0`), fails
+    /// fast with a structured error. In `--capture-mode auto` before the first frame succeeds,
+    /// leaves the state awaiting so `FirstFrameGuard` can cleanly fall back to `CpuOnPaint`.
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos")),
+        allow(dead_code)
+    )]
+    pub fn on_accelerated_submit_error(
+        &mut self,
+        frame: u32,
+        err: StructuredError,
+    ) -> StepperAction {
+        eprintln!(
+            "[cef-rs-worker] accelerated capture error tab={} frame={}: {}",
+            self.tab_id, frame, err.message
+        );
+        if self.capture_config.capture_mode == CaptureMode::Gpu || self.frame_counter > 0 {
+            self.fail(err.with_failed_frame(Some(frame)))
+        } else {
+            StepperAction::None
+        }
     }
 
     pub fn is_terminal(&self) -> bool {
@@ -493,6 +540,7 @@ impl FrameStepper {
         self.last_retry_at = now;
         self.retry_count = 0;
         self.stale_paint_fast_retries = 0;
+        self.pending_accelerated_retry = false;
         self.pump_signal.schedule_work(0);
     }
 
@@ -866,6 +914,13 @@ impl FrameStepper {
             if action != StepperAction::None {
                 return action;
             }
+        }
+
+        if self.pending_accelerated_retry
+            && matches!(self.state, StepperState::AwaitingPaint { .. })
+        {
+            self.pending_accelerated_retry = false;
+            return StepperAction::TriggerPaint;
         }
 
         let retry_delay = if self.retry_count == 0 {
@@ -1435,5 +1490,88 @@ mod tests {
             parse_bridge_error_payload("Uncaught Error: boom"),
             (None, "Uncaught Error: boom".into())
         );
+    }
+
+    #[test]
+    fn accelerated_submit_error_fails_fast_in_gpu_mode_and_after_first_frame_but_allows_auto_fallback_on_frame_0(
+    ) {
+        let make_err = || {
+            StructuredError::new(
+                ErrorCode::InternalError,
+                "simulated accelerated paint failure",
+                "retry",
+                false,
+            )
+        };
+
+        // 1. Auto mode before frame 0 completes: log & keep awaiting so FirstFrameGuard can fall back.
+        let mut auto_f0 = make_render_stepper(2, BridgeMode::Required, 5_000);
+        auto_f0.set_capture_config(CaptureConfig {
+            capture_mode: CaptureMode::Auto,
+            ..CaptureConfig::default()
+        });
+        auto_f0.on_load_end();
+        auto_f0.on_console_message(false, "__CEF_BRIDGE_READY__");
+        auto_f0.assign_frame(0, 1);
+        auto_f0.on_console_message(false, "__CEF_FRAME_READY__:0");
+        assert_eq!(auto_f0.pending_accelerated_paint(), Some((2, 0, 1)));
+        assert_eq!(
+            auto_f0.on_accelerated_submit_error(0, make_err()),
+            StepperAction::None
+        );
+        assert!(auto_f0.fatal_error.is_none());
+
+        // 2. Auto mode AFTER frame 0 succeeded: fail fast immediately (never hang 30s).
+        auto_f0.complete_accelerated_frame(0, 1);
+        assert_eq!(auto_f0.frame_counter, 1);
+        auto_f0.assign_frame(1, 2);
+        auto_f0.on_console_message(false, "__CEF_FRAME_READY__:1");
+        assert_eq!(
+            auto_f0.on_accelerated_submit_error(1, make_err()),
+            StepperAction::AbortAll
+        );
+        assert_eq!(auto_f0.fatal_error.as_ref().unwrap().failed_frame, Some(1));
+
+        // 3. Strict GPU mode: fails fast immediately even on frame 0.
+        let mut gpu_f0 = make_render_stepper(3, BridgeMode::Required, 5_000);
+        gpu_f0.set_capture_config(CaptureConfig {
+            capture_mode: CaptureMode::Gpu,
+            ..CaptureConfig::default()
+        });
+        gpu_f0.on_load_end();
+        gpu_f0.on_console_message(false, "__CEF_BRIDGE_READY__");
+        gpu_f0.assign_frame(0, 0);
+        gpu_f0.on_console_message(false, "__CEF_FRAME_READY__:0");
+        assert_eq!(gpu_f0.pending_accelerated_paint(), Some((3, 0, 0)));
+        assert_eq!(
+            gpu_f0.on_accelerated_submit_error(0, make_err()),
+            StepperAction::AbortAll
+        );
+        assert_eq!(gpu_f0.fatal_error.as_ref().unwrap().failed_frame, Some(0));
+    }
+
+    #[test]
+    fn accelerated_stale_triggers_fast_retry_on_next_tick_bounded_by_retry_limit() {
+        let mut s = make_render_stepper(4, BridgeMode::Required, 30_000);
+        s.on_load_end();
+        s.on_console_message(false, "__CEF_BRIDGE_READY__");
+        s.assign_frame(5, 2);
+        s.on_console_message(false, "__CEF_FRAME_READY__:5");
+        assert_eq!(s.pending_accelerated_paint(), Some((4, 5, 2)));
+
+        for attempt in 1..=MAX_STALE_PAINT_FAST_RETRIES {
+            s.on_accelerated_stale(5);
+            assert_eq!(s.stale_paint_drops, attempt as u64);
+            assert_eq!(s.tick(), StepperAction::TriggerPaint);
+            // Consumed on tick; a second tick immediately returns None until next stale or timeout.
+            assert_eq!(s.tick(), StepperAction::None);
+        }
+        // Exceeding MAX_STALE_PAINT_FAST_RETRIES falls back to normal periodic cadence.
+        s.on_accelerated_stale(5);
+        assert_eq!(
+            s.stale_paint_drops,
+            (MAX_STALE_PAINT_FAST_RETRIES + 1) as u64
+        );
+        assert_eq!(s.tick(), StepperAction::None);
     }
 }

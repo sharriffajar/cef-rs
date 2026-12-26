@@ -348,6 +348,12 @@ vulkaninfo --summary           # Vulkan device check
 
 If `doctor --json` lists `/dev/dri/renderD*` or `/dev/nvidia*` in `gpu_devices`, start with `--backend gpu-vulkan`. NVIDIA containers and hosts need the NVIDIA driver and `nvidia-container-toolkit` (or host driver exposure) so `/dev/nvidia*` is visible.
 
+### Google Colab & Headless NVIDIA Containers
+
+- Use `--backend gpu-egl` when `/usr/lib64-nvidia/libEGL_nvidia.so.0` is present without `/dev/dri` or an NVIDIA Vulkan ICD (default on Google Colab T4).
+- `cef-rs-renderer` automatically sets `__EGL_VENDOR_LIBRARY_FILENAMES` for `--backend gpu-egl` when `libEGL_nvidia.so.0` exists and `/usr/share/glvnd/egl_vendor.d/` has no NVIDIA JSON, preventing silent fallback to Mesa `llvmpipe`. Set `__EGL_VENDOR_LIBRARY_FILENAMES` explicitly to override.
+- Without `/dev/dri`, `--capture-mode auto` runs GPU WebGL + `cpu-onpaint` + `h264_nvenc` (strict `--capture-mode gpu` fails fast).
+
 ### WSL2 (Windows 11 + WSLg / GPU Paravirtualization)
 
 1. Install the current **Windows** GPU driver on the host (NVIDIA/AMD/Intel WSL-enabled driver), reboot, then confirm the device is exposed inside WSL:

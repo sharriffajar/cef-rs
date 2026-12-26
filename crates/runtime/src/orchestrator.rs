@@ -103,6 +103,26 @@ fn is_accelerated_capture_backend(name: &str) -> bool {
     matches!(name, "win-d3d11" | "linux-dmabuf" | "mac-iosurface")
 }
 
+/// Returns true when `--capture-mode auto` planned an accelerated pixel format (such as `Nv12`),
+/// the worker's GPU probe fell back cleanly to `cpu-onpaint` (`Bgra8`), and the orchestrator
+/// should restart the worker + SHM + FFmpeg in `CaptureMode::Cpu` rather than failing with a
+/// protocol violation.
+fn should_auto_fallback_on_caps_mismatch(
+    mode: CaptureMode,
+    expected_pix_fmt: cef_rs_core::PixelFormat,
+    expected_slot_bytes: usize,
+    caps: &ActiveCaptureCaps,
+) -> bool {
+    if mode != CaptureMode::Auto {
+        return false;
+    }
+    if caps.backend != "cpu-onpaint" || caps.pix_fmt != cef_rs_core::PixelFormat::Bgra8 {
+        return false;
+    }
+    caps.pix_fmt != expected_pix_fmt
+        || (caps.frame_bytes != 0 && caps.frame_bytes != expected_slot_bytes)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FirstFrameAction {
     Wait,
@@ -554,11 +574,11 @@ pub fn run_render_job_with_capture(
     let tabs = job.workers.max(1).min(job.total_frames as usize);
     let mut dispatcher = FrameDispatcher::new(job.total_frames, tabs);
     let slot_count = dispatcher.window_size + 2;
-    // PR 1 negotiates Bgra8 from the CPU OnPaint capture plan; PR 2-4 can switch this to Nv12
-    // once a GPU capture backend advertises an NV12 capability capsule.
-    let expected_pix_fmt = cef_rs_core::planned_pixel_format_with_context(
+    let expected_pix_fmt = cef_rs_core::planned_pixel_format_for_job(
         &capture,
         job.backend.is_gpu(),
+        job.width,
+        job.height,
         cef_rs_core::PINNED_CEF_MAJOR_FOR_CAPTURE,
         cef_rs_encoder::detect_gpu_vendor_strings(),
     );
@@ -645,7 +665,7 @@ pub fn run_render_job_with_capture(
     let mut fatal_error: Option<StructuredError> = None;
     let mut worker_eof = false;
     let mut first_frame_guard = FirstFrameGuard::new(capture.capture_mode);
-    let mut auto_fallback_triggered = false;
+    let mut auto_fallback_reason: Option<String> = None;
 
     while !dispatcher.is_complete() {
         if cancel.is_cancelled() {
@@ -662,6 +682,23 @@ pub fn run_render_job_with_capture(
                         fatal_error = Some(protocol_violation(format!(
                             "Worker protocol version mismatch: worker speaks v{protocol_version}, orchestrator requires v{WORKER_PROTOCOL_VERSION}."
                         )));
+                        break;
+                    }
+                    if should_auto_fallback_on_caps_mismatch(
+                        capture.capture_mode,
+                        expected_pix_fmt,
+                        shm_pool.slot_bytes(),
+                        &caps,
+                    ) {
+                        let reason = caps.fallback_reason.clone().unwrap_or_else(|| {
+                            format!(
+                                "worker resolved to '{}' ({:?}) while parent planned {:?}",
+                                caps.backend, caps.pix_fmt, expected_pix_fmt
+                            )
+                        });
+                        auto_fallback_reason = Some(format!(
+                            "accelerated capture probe fell back to cpu-onpaint ({reason}); restarting with cpu-onpaint"
+                        ));
                         break;
                     }
                     if caps.frame_bytes != 0 && caps.frame_bytes != shm_pool.slot_bytes() {
@@ -827,7 +864,10 @@ pub fn run_render_job_with_capture(
             Err(mpsc::RecvTimeoutError::Timeout) => match first_frame_guard.poll(Instant::now()) {
                 FirstFrameAction::Wait => {}
                 FirstFrameAction::FallbackToCpu => {
-                    auto_fallback_triggered = true;
+                    auto_fallback_reason = Some(
+                        "accelerated capture received no first frame; falling back to cpu-onpaint"
+                            .to_string(),
+                    );
                     break;
                 }
                 FirstFrameAction::FailStrict => {
@@ -858,10 +898,8 @@ pub fn run_render_job_with_capture(
         }
     }
 
-    if auto_fallback_triggered {
-        eprintln!(
-            "[cef-rs] accelerated capture received no first frame; falling back to cpu-onpaint"
-        );
+    if let Some(reason) = auto_fallback_reason {
+        eprintln!("[cef-rs] {reason}");
         let _ = worker.send_command(&WorkerCommand::Shutdown);
         worker.close_cmd_pipe();
         let _ = encode_tx.send(EncodeCmd::Abort);
@@ -1051,5 +1089,60 @@ mod tests {
             cpu_guard.poll(Instant::now() + Duration::from_secs(60)),
             FirstFrameAction::Wait
         );
+    }
+
+    #[test]
+    fn should_auto_fallback_on_caps_mismatch_only_for_auto_cpu_onpaint_fallback() {
+        let nv12_slot = 1920 * 1080 * 3 / 2;
+        let bgra_slot = 1920 * 1080 * 4;
+        let cpu_fallback_caps = ActiveCaptureCaps {
+            backend: "cpu-onpaint".to_string(),
+            pix_fmt: cef_rs_core::PixelFormat::Bgra8,
+            frame_bytes: bgra_slot,
+            begin_frame_active: true,
+            fallback_reason: Some("probe failed".to_string()),
+        };
+
+        // Auto mode planned NV12, worker fell back to CpuOnPaint BGRA8 -> trigger clean CPU restart.
+        assert!(should_auto_fallback_on_caps_mismatch(
+            CaptureMode::Auto,
+            cef_rs_core::PixelFormat::Nv12,
+            nv12_slot,
+            &cpu_fallback_caps
+        ));
+
+        // Strict GPU mode or already-CPU mode must NOT silently restart.
+        assert!(!should_auto_fallback_on_caps_mismatch(
+            CaptureMode::Gpu,
+            cef_rs_core::PixelFormat::Nv12,
+            nv12_slot,
+            &cpu_fallback_caps
+        ));
+        assert!(!should_auto_fallback_on_caps_mismatch(
+            CaptureMode::Cpu,
+            cef_rs_core::PixelFormat::Nv12,
+            nv12_slot,
+            &cpu_fallback_caps
+        ));
+
+        // Matching Bgra8 slot needs no restart.
+        assert!(!should_auto_fallback_on_caps_mismatch(
+            CaptureMode::Auto,
+            cef_rs_core::PixelFormat::Bgra8,
+            bgra_slot,
+            &cpu_fallback_caps
+        ));
+
+        // Non-cpu-onpaint backend with mismatched format remains a real protocol violation.
+        let bad_accel_caps = ActiveCaptureCaps {
+            backend: "linux-dmabuf".to_string(),
+            ..cpu_fallback_caps
+        };
+        assert!(!should_auto_fallback_on_caps_mismatch(
+            CaptureMode::Auto,
+            cef_rs_core::PixelFormat::Nv12,
+            nv12_slot,
+            &bad_accel_caps
+        ));
     }
 }

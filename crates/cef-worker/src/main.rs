@@ -19,8 +19,8 @@ use cef::{
 };
 use cef_rs_core::{
     cef_amd_guard_fallback_caps, cef_amd_shared_texture_guard_reason, expand_preview_paths,
-    planned_pixel_format, planned_pixel_format_with_context, ActiveCaptureCaps, ErrorCode,
-    FrameSink, StructuredError, WorkerCommand, WorkerMessage, WORKER_PROTOCOL_VERSION,
+    planned_pixel_format_for_job, ActiveCaptureCaps, ErrorCode, FrameSink, StructuredError,
+    WorkerCommand, WorkerMessage, WORKER_PROTOCOL_VERSION,
 };
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use cef_rs_core::{CaptureMode, PixelFormat};
@@ -224,6 +224,15 @@ fn main() {
     let coordinator = ShutdownCoordinator::new(Arc::clone(&pump_signal));
     let tab_count = args.effective_tabs();
 
+    let planned_pix_fmt = planned_pixel_format_for_job(
+        &capture,
+        args.backend.is_gpu(),
+        args.width,
+        args.height,
+        cef_major,
+        cef_rs_encoder::detect_gpu_vendor_strings(),
+    );
+
     // Map parent-owned shared memory in multi-tab Render mode.
     let shm: Option<Arc<WorkerShm>> = if args.mode == WorkerMode::Render {
         let slot_count = require_arg(
@@ -231,12 +240,6 @@ fn main() {
             "--slot-count",
             "Launch via cef-rs-renderer.",
             &progress,
-        );
-        let planned_pix_fmt = planned_pixel_format_with_context(
-            &capture,
-            args.backend.is_gpu(),
-            cef_major,
-            cef_rs_encoder::detect_gpu_vendor_strings(),
         );
         match platform::shm::open_for_worker_with_format(
             args.shm_fd,
@@ -409,10 +412,8 @@ fn main() {
                 let _ = ctx;
                 accelerated_caps = Some(ActiveCaptureCaps {
                     backend: "linux-dmabuf".to_string(),
-                    pix_fmt: planned_pixel_format(&capture, args.backend.is_gpu()),
-                    frame_bytes: planned_pixel_format(&capture, args.backend.is_gpu())
-                        .frame_bytes(args.width, args.height)
-                        .unwrap_or(0),
+                    pix_fmt,
+                    frame_bytes: pix_fmt.frame_bytes(args.width, args.height).unwrap_or(0),
                     begin_frame_active: true,
                     fallback_reason: None,
                 });
@@ -459,10 +460,8 @@ fn main() {
                 let _ = ctx;
                 accelerated_caps = Some(ActiveCaptureCaps {
                     backend: "mac-iosurface".to_string(),
-                    pix_fmt: planned_pixel_format(&capture, args.backend.is_gpu()),
-                    frame_bytes: planned_pixel_format(&capture, args.backend.is_gpu())
-                        .frame_bytes(args.width, args.height)
-                        .unwrap_or(0),
+                    pix_fmt,
+                    frame_bytes: pix_fmt.frame_bytes(args.width, args.height).unwrap_or(0),
                     begin_frame_active: true,
                     fallback_reason: None,
                 });
@@ -517,6 +516,27 @@ fn main() {
                 false,
             ),
         );
+    }
+
+    // In `--capture-mode auto`, if the pre-CEF GPU capture probe fell back to `cpu-onpaint`
+    // (`Bgra8`) while parent/worker SHM was planned for `Nv12`, report `WorkerReady` immediately
+    // and exit cleanly without paying `cef::initialize()` cost so the parent orchestrator can
+    // restart in `CaptureMode::Cpu` with matching `Bgra8` SHM and FFmpeg pipes.
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    if args.mode == WorkerMode::Render && capture.capture_mode == CaptureMode::Auto {
+        if let Some(caps) = &accelerated_caps {
+            if caps.pix_fmt != planned_pix_fmt {
+                let mut guard = progress.lock().unwrap();
+                guard.send(&WorkerMessage::WorkerReady {
+                    tabs: tab_count,
+                    protocol_version: WORKER_PROTOCOL_VERSION,
+                    caps: caps.clone(),
+                });
+                guard.shutdown();
+                drop(guard);
+                std::process::exit(0);
+            }
+        }
     }
 
     let mut cef_app = WorkerApp::new(args.backend, args.bridge_mode, Arc::clone(&pump_signal));
@@ -663,8 +683,8 @@ fn main() {
         #[allow(unused_mut)]
         let mut caps = ActiveCaptureCaps {
             backend: backend_name.to_string(),
-            pix_fmt: planned_pixel_format(&capture, args.backend.is_gpu()),
-            frame_bytes: planned_pixel_format(&capture, args.backend.is_gpu())
+            pix_fmt: planned_pix_fmt,
+            frame_bytes: planned_pix_fmt
                 .frame_bytes(args.width, args.height)
                 .unwrap_or(0),
             begin_frame_active: true,

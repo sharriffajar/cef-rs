@@ -550,18 +550,38 @@ pub struct EncoderPlan {
     pub output_pix_fmt: Option<&'static str>,
 }
 
-/// Builds the FFmpeg arguments for `encoder` (`None` = `libx264` fallback). Pure and platform-neutral
-/// so every vendor branch can be unit-tested on any host.
+/// Builds the FFmpeg arguments for `encoder` (`None` = `libx264` fallback) assuming full-range
+/// RGB/BGRA input. Pure and platform-neutral so every vendor branch can be unit-tested on any host.
 pub fn build_encoder_plan(
     encoder: Option<HwEncoder>,
     encoding: &EncodingConfig,
     vaapi_device: Option<&Path>,
 ) -> EncoderPlan {
+    build_encoder_plan_for_pixel_format(encoder, encoding, vaapi_device, PixelFormat::Bgra8)
+}
+
+/// Builds the FFmpeg arguments for `encoder` and the negotiated raw input pixel format.
+///
+/// Full-range `Bgra8`/`Rgba8` inputs pass through `BASE_SCALE_FILTER` (`in_range=full -> out_range=tv`,
+/// BT.709). `Nv12` inputs from GPU accelerated capture are already BT.709 TV-range (`16..235`) and
+/// MUST skip `scale=in_range=full:out_range=tv` to avoid double color-range compression and
+/// redundant CPU `swscale` conversions.
+pub fn build_encoder_plan_for_pixel_format(
+    encoder: Option<HwEncoder>,
+    encoding: &EncodingConfig,
+    vaapi_device: Option<&Path>,
+    input_pix_fmt: PixelFormat,
+) -> EncoderPlan {
     let crf = encoding.crf.to_string();
+    let is_nv12 = input_pix_fmt == PixelFormat::Nv12;
     match encoder {
         None => EncoderPlan {
             pre_input_args: Vec::new(),
-            video_filter: BASE_SCALE_FILTER.to_string(),
+            video_filter: if is_nv12 {
+                String::new()
+            } else {
+                BASE_SCALE_FILTER.to_string()
+            },
             encoder_args: vec![
                 "-c:v".into(),
                 "libx264".into(),
@@ -572,11 +592,15 @@ pub fn build_encoder_plan(
                 "-x264-params".into(),
                 "open-gop=0:stitchable=1:scenecut=0".into(),
             ],
-            output_pix_fmt: Some("yuv420p"),
+            output_pix_fmt: if is_nv12 { None } else { Some("yuv420p") },
         },
         Some(HwEncoder::Nvenc) => EncoderPlan {
             pre_input_args: Vec::new(),
-            video_filter: BASE_SCALE_FILTER.to_string(),
+            video_filter: if is_nv12 {
+                String::new()
+            } else {
+                BASE_SCALE_FILTER.to_string()
+            },
             encoder_args: vec![
                 "-c:v".into(),
                 "h264_nvenc".into(),
@@ -593,7 +617,7 @@ pub fn build_encoder_plan(
                 "-forced-idr".into(),
                 "1".into(),
             ],
-            output_pix_fmt: Some("yuv420p"),
+            output_pix_fmt: Some(if is_nv12 { "nv12" } else { "yuv420p" }),
         },
         Some(HwEncoder::Vaapi) => EncoderPlan {
             pre_input_args: vec![
@@ -603,7 +627,11 @@ pub fn build_encoder_plan(
                     .to_string_lossy()
                     .into_owned(),
             ],
-            video_filter: format!("{BASE_SCALE_FILTER},format=nv12,hwupload"),
+            video_filter: if is_nv12 {
+                "format=nv12,hwupload".to_string()
+            } else {
+                format!("{BASE_SCALE_FILTER},format=nv12,hwupload")
+            },
             encoder_args: vec![
                 "-c:v".into(),
                 "h264_vaapi".into(),
@@ -616,7 +644,11 @@ pub fn build_encoder_plan(
         },
         Some(HwEncoder::Amf) => EncoderPlan {
             pre_input_args: Vec::new(),
-            video_filter: BASE_SCALE_FILTER.to_string(),
+            video_filter: if is_nv12 {
+                String::new()
+            } else {
+                BASE_SCALE_FILTER.to_string()
+            },
             encoder_args: vec![
                 "-c:v".into(),
                 "h264_amf".into(),
@@ -631,11 +663,15 @@ pub fn build_encoder_plan(
                 "-qp_b".into(),
                 crf,
             ],
-            output_pix_fmt: Some("yuv420p"),
+            output_pix_fmt: Some(if is_nv12 { "nv12" } else { "yuv420p" }),
         },
         Some(HwEncoder::Qsv) => EncoderPlan {
             pre_input_args: Vec::new(),
-            video_filter: format!("{BASE_SCALE_FILTER},format=nv12"),
+            video_filter: if is_nv12 {
+                String::new()
+            } else {
+                format!("{BASE_SCALE_FILTER},format=nv12")
+            },
             encoder_args: vec![
                 "-c:v".into(),
                 "h264_qsv".into(),
@@ -650,14 +686,18 @@ pub fn build_encoder_plan(
         },
         Some(HwEncoder::VideoToolbox) => EncoderPlan {
             pre_input_args: Vec::new(),
-            video_filter: BASE_SCALE_FILTER.to_string(),
+            video_filter: if is_nv12 {
+                String::new()
+            } else {
+                BASE_SCALE_FILTER.to_string()
+            },
             encoder_args: vec![
                 "-c:v".into(),
                 "h264_videotoolbox".into(),
                 "-q:v".into(),
                 videotoolbox_quality(encoding.crf),
             ],
-            output_pix_fmt: Some("yuv420p"),
+            output_pix_fmt: Some(if is_nv12 { "nv12" } else { "yuv420p" }),
         },
     }
 }
@@ -916,7 +956,12 @@ impl FfmpegPipe {
         } else {
             None
         };
-        let plan = build_encoder_plan(selected_hw, cfg.encoding, vaapi_device.as_deref());
+        let plan = build_encoder_plan_for_pixel_format(
+            selected_hw,
+            cfg.encoding,
+            vaapi_device.as_deref(),
+            options.pixel_format,
+        );
 
         let mut cmd = Command::new("ffmpeg");
         cmd.args([
@@ -997,7 +1042,9 @@ impl FfmpegPipe {
                 ]);
             }
         } else {
-            cmd.args(["-vf", &plan.video_filter]);
+            if !plan.video_filter.is_empty() {
+                cmd.args(["-vf", &plan.video_filter]);
+            }
             cmd.args(&plan.encoder_args);
             if let Some(pix_fmt) = plan.output_pix_fmt {
                 cmd.args(["-pix_fmt", pix_fmt]);
@@ -1658,5 +1705,104 @@ mod tests {
             .windows(2)
             .any(|pair| pair[0] == "-c:v" && pair[1] == "h264_nvenc"));
         assert!(!nvenc_args.iter().any(|arg| arg == "-vaapi_device"));
+    }
+
+    #[test]
+    fn nv12_encoder_plan_skips_full_to_tv_scale_and_keeps_nv12_for_hw_encoders() {
+        let encoding = EncodingConfig {
+            crf: 18,
+            preset: EncoderPreset::Fast,
+        };
+        let cases: [(Option<HwEncoder>, &str, Option<&str>); 6] = [
+            (None, "", None),
+            (Some(HwEncoder::Nvenc), "", Some("nv12")),
+            (Some(HwEncoder::Vaapi), "format=nv12,hwupload", None),
+            (Some(HwEncoder::Amf), "", Some("nv12")),
+            (Some(HwEncoder::Qsv), "", Some("nv12")),
+            (Some(HwEncoder::VideoToolbox), "", Some("nv12")),
+        ];
+        for (encoder, expected_vf, expected_pix_fmt) in cases {
+            let plan = build_encoder_plan_for_pixel_format(
+                encoder,
+                &encoding,
+                Some(Path::new("/dev/dri/renderD128")),
+                PixelFormat::Nv12,
+            );
+            assert_eq!(plan.video_filter, expected_vf, "encoder={encoder:?}");
+            assert!(
+                !plan.video_filter.contains("in_range=full"),
+                "NV12 input must never be rescaled full->tv for {encoder:?}: {}",
+                plan.video_filter
+            );
+            assert_eq!(plan.output_pix_fmt, expected_pix_fmt, "encoder={encoder:?}");
+        }
+    }
+
+    #[test]
+    fn ffmpeg_pipe_nv12_preserves_tv_range_luma_without_double_compression() {
+        let ffmpeg_ok = Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ffmpeg_ok {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("nv12_range.mp4");
+        let w = 16u32;
+        let h = 16u32;
+        let encoding = EncodingConfig {
+            crf: 0,
+            preset: EncoderPreset::Fast,
+        };
+        let mut pipe = FfmpegPipe::spawn_with_options(
+            &FfmpegPipeConfig {
+                width: w,
+                height: h,
+                fps: 30,
+                encoding: &encoding,
+                output_path: &output,
+                audio_path: None,
+                duration_sec: None,
+                prefer_nvenc: false,
+            },
+            &FfmpegSpawnOptions {
+                pixel_format: PixelFormat::Nv12,
+                transparent: false,
+                alpha_codec: AlphaCodec::Auto,
+            },
+        )
+        .unwrap();
+
+        let mut nv12 = vec![0u8; (w * h * 3 / 2) as usize];
+        for row in 0..h as usize {
+            for col in 0..w as usize {
+                nv12[row * w as usize + col] = if col < (w / 2) as usize { 16 } else { 235 };
+            }
+        }
+        for b in &mut nv12[(w * h) as usize..] {
+            *b = 128;
+        }
+        pipe.write_bgra_frame(0, &nv12).unwrap();
+        pipe.finish_pipe().unwrap();
+
+        let decoded = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&output)
+            .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
+            .output()
+            .unwrap();
+        assert!(decoded.status.success());
+        assert_eq!(
+            decoded.stdout[0], 16,
+            "black TV-range luma must stay 16 (not crushed to ~30)"
+        );
+        assert_eq!(
+            decoded.stdout[w as usize - 1],
+            235,
+            "white TV-range luma must stay 235 (not crushed to ~218)"
+        );
     }
 }

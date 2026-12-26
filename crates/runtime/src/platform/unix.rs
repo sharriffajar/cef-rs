@@ -602,6 +602,72 @@ pub mod cef_platform {
         let _ = (cmd, cef_dir);
     }
 
+    #[cfg(target_os = "linux")]
+    fn args_use_gpu_egl(args: &[String]) -> bool {
+        args.windows(2)
+            .any(|pair| pair[0] == "--backend" && pair[1] == "gpu-egl")
+            || args.iter().any(|arg| arg == "--backend=gpu-egl")
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn resolve_nvidia_egl_vendor_override(
+        vendor_dirs: &[&Path],
+        lib_candidates: &[&Path],
+        cache_dir: &Path,
+    ) -> Option<PathBuf> {
+        let has_registered_nvidia = vendor_dirs.iter().any(|dir| {
+            std::fs::read_dir(dir).ok().is_some_and(|entries| {
+                entries.flatten().any(|entry| {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    name.ends_with(".json") && name.contains("nvidia")
+                })
+            })
+        });
+        if has_registered_nvidia {
+            return None;
+        }
+        let lib_path = lib_candidates.iter().find(|path| path.is_file())?;
+        let json_path = cache_dir.join("10_nvidia_egl.json");
+        let payload = serde_json::json!({
+            "file_format_version": "1.0.0",
+            "ICD": {
+                "library_path": lib_path.to_string_lossy(),
+            }
+        });
+        std::fs::write(&json_path, payload.to_string()).ok()?;
+        Some(json_path)
+    }
+
+    /// Configures `__EGL_VENDOR_LIBRARY_FILENAMES` for `--backend gpu-egl` on headless NVIDIA
+    /// containers (such as Google Colab) where `libEGL_nvidia.so.0` is installed without a GLVND
+    /// `10_nvidia.json` vendor file. Never overrides a user-provided value.
+    pub fn maybe_configure_nvidia_egl_env(cmd: &mut Command, cache_dir: &Path, args: &[String]) {
+        #[cfg(target_os = "linux")]
+        {
+            if !args_use_gpu_egl(args)
+                || std::env::var_os("__EGL_VENDOR_LIBRARY_FILENAMES").is_some()
+            {
+                return;
+            }
+            let vendor_dirs = [
+                Path::new("/usr/share/glvnd/egl_vendor.d"),
+                Path::new("/etc/glvnd/egl_vendor.d"),
+            ];
+            let lib_candidates = [
+                Path::new("/usr/lib64-nvidia/libEGL_nvidia.so.0"),
+                Path::new("/usr/lib/x86_64-linux-gnu/libEGL_nvidia.so.0"),
+                Path::new("/usr/lib/aarch64-linux-gnu/libEGL_nvidia.so.0"),
+            ];
+            if let Some(json_path) =
+                resolve_nvidia_egl_vendor_override(&vendor_dirs, &lib_candidates, cache_dir)
+            {
+                cmd.env("__EGL_VENDOR_LIBRARY_FILENAMES", json_path);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (cmd, cache_dir, args);
+    }
+
     pub fn cef_library_present(cef_dir: &Path) -> bool {
         #[cfg(target_os = "linux")]
         {

@@ -261,7 +261,7 @@ wrap_render_handler! {
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         fn on_accelerated_paint(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             type_: PaintElementType,
             _dirty_rects: Option<&[Rect]>,
             info: Option<&cef::AcceleratedPaintInfo>,
@@ -271,7 +271,7 @@ wrap_render_handler! {
             }
             let Some(info) = info else { return; };
             let pending = self.stepper.lock().unwrap().pending_accelerated_paint();
-            let Some((frame, shm_slot)) = pending else {
+            let Some((tab_id, frame, shm_slot)) = pending else {
                 return;
             };
             let token = crate::platform::capture::frame_sentinel_token_for(frame);
@@ -286,57 +286,76 @@ wrap_render_handler! {
             let on_stale = Arc::new(move |p: crate::platform::capture::PendingGpuFrame| {
                 stepper.lock().unwrap().on_accelerated_stale(p.frame);
             });
-            self.stepper
-                .lock()
-                .unwrap()
-                .notify_accelerated_sentinel_verified();
-            #[cfg(target_os = "windows")]
-            if let Some(ctx) = win_capture_context() {
-                let mut backend = ctx.backend.lock().unwrap();
-                backend.begin_accelerated_frame(
-                    0,
-                    frame,
-                    shm_slot,
-                    token,
-                    ctx.shm.clone(),
-                    ctx.config.clone(),
-                    Some(on_ready),
-                    Some(on_stale),
-                );
-                let _ = backend.submit_accelerated_paint(info);
+            let submit_result: Option<cef_rs_core::RenderResult<_>> = {
+                #[cfg(target_os = "windows")]
+                {
+                    win_capture_context().map(|ctx| {
+                        let mut backend = ctx.backend.lock().unwrap();
+                        backend.begin_accelerated_frame(
+                            tab_id,
+                            frame,
+                            shm_slot,
+                            token,
+                            ctx.shm.clone(),
+                            ctx.config.clone(),
+                            Some(on_ready),
+                            Some(on_stale),
+                        );
+                        backend.submit_accelerated_paint(info)
+                    })
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    linux_capture_context().map(|ctx| {
+                        let mut backend = ctx.backend.lock().unwrap();
+                        backend.begin_accelerated_frame(
+                            tab_id,
+                            frame,
+                            shm_slot,
+                            token,
+                            ctx.shm.clone(),
+                            ctx.config.clone(),
+                            Some(on_ready),
+                            Some(on_stale),
+                        );
+                        backend.submit_accelerated_paint(info)
+                    })
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    mac_capture_context().map(|ctx| {
+                        let mut backend = ctx.backend.lock().unwrap();
+                        backend.begin_accelerated_frame(
+                            tab_id,
+                            frame,
+                            shm_slot,
+                            token,
+                            ctx.shm.clone(),
+                            ctx.config.clone(),
+                            Some(on_ready),
+                            Some(on_stale),
+                        );
+                        backend.submit_accelerated_paint(info)
+                    })
+                }
+            };
+            match submit_result {
+                Some(Ok(_)) => {
+                    self.stepper
+                        .lock()
+                        .unwrap()
+                        .notify_accelerated_sentinel_verified();
+                }
+                Some(Err(err)) => {
+                    let action = self
+                        .stepper
+                        .lock()
+                        .unwrap()
+                        .on_accelerated_submit_error(frame, err);
+                    dispatch_action(browser, action, &self.coordinator);
+                }
+                None => {}
             }
-            #[cfg(target_os = "linux")]
-            if let Some(ctx) = linux_capture_context() {
-                let mut backend = ctx.backend.lock().unwrap();
-                backend.begin_accelerated_frame(
-                    0,
-                    frame,
-                    shm_slot,
-                    token,
-                    ctx.shm.clone(),
-                    ctx.config.clone(),
-                    Some(on_ready),
-                    Some(on_stale),
-                );
-                let _ = backend.submit_accelerated_paint(info);
-            }
-            #[cfg(target_os = "macos")]
-            if let Some(ctx) = mac_capture_context() {
-                let mut backend = ctx.backend.lock().unwrap();
-                backend.begin_accelerated_frame(
-                    0,
-                    frame,
-                    shm_slot,
-                    token,
-                    ctx.shm.clone(),
-                    ctx.config.clone(),
-                    Some(on_ready),
-                    Some(on_stale),
-                );
-                let _ = backend.submit_accelerated_paint(info);
-            }
-            #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-            let _ = (token, on_ready, on_stale);
         }
     }
 }

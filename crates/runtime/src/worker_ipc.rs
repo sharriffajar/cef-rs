@@ -315,6 +315,7 @@ pub fn spawn_worker(spec: &WorkerSpawnSpec) -> RenderResult<WorkerProcess> {
     }
 
     platform::cef_env::configure_cef_env(&mut cmd, &spec.cef_dir);
+    platform::cef_env::maybe_configure_nvidia_egl_env(&mut cmd, cache_dir.path(), &spec.args);
     cmd.stdin(Stdio::null()).stderr(Stdio::piped());
     for (k, v) in &spec.extra_env {
         cmd.env(k, v);
@@ -577,5 +578,53 @@ mod tests {
             out,
             b"normal worker line\nwarning: keep me\n\xff\xfe binary\n"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nvidia_egl_glvnd_override_writes_json_only_when_unregistered_and_lib_exists() {
+        let root = tempfile::tempdir().unwrap();
+        let vendor_dir = root.path().join("egl_vendor.d");
+        let lib_dir = root.path().join("lib64-nvidia");
+        let cache_dir = root.path().join("cache");
+        std::fs::create_dir_all(&vendor_dir).unwrap();
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(vendor_dir.join("50_mesa.json"), b"{}").unwrap();
+
+        let lib_path = lib_dir.join("libEGL_nvidia.so.0");
+        // Missing libEGL_nvidia.so.0 -> no override.
+        assert!(platform::cef_env::resolve_nvidia_egl_vendor_override(
+            &[vendor_dir.as_path()],
+            &[lib_path.as_path()],
+            &cache_dir
+        )
+        .is_none());
+
+        // Present libEGL_nvidia.so.0 without NVIDIA vendor JSON -> writes per-worker ICD JSON.
+        std::fs::write(&lib_path, b"elf").unwrap();
+        let out = platform::cef_env::resolve_nvidia_egl_vendor_override(
+            &[vendor_dir.as_path()],
+            &[lib_path.as_path()],
+            &cache_dir,
+        )
+        .expect("should generate NVIDIA EGL vendor JSON");
+        assert_eq!(out, cache_dir.join("10_nvidia_egl.json"));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(parsed["file_format_version"], "1.0.0");
+        assert_eq!(
+            parsed["ICD"]["library_path"],
+            lib_path.to_string_lossy().as_ref()
+        );
+
+        // Once 10_nvidia.json is registered by the OS, do not override.
+        std::fs::write(vendor_dir.join("10_nvidia.json"), b"{}").unwrap();
+        assert!(platform::cef_env::resolve_nvidia_egl_vendor_override(
+            &[vendor_dir.as_path()],
+            &[lib_path.as_path()],
+            &cache_dir
+        )
+        .is_none());
     }
 }

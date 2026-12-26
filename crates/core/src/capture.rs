@@ -353,6 +353,43 @@ pub fn planned_pixel_format_with_context(
     planned_pixel_format(capture, backend_is_gpu)
 }
 
+/// Returns true when the current OS GPU NV12 conversion path supports `width x height`.
+/// Linux Vulkan and macOS Metal compute shaders pack 4x2 texel tiles (`width % 4 == 0`),
+/// while Windows D3D11 VideoProcessor supports any even dimensions.
+pub fn nv12_capture_dimensions_supported(width: u32, height: u32) -> bool {
+    if width == 0 || height == 0 || !height.is_multiple_of(2) {
+        return false;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        width.is_multiple_of(4)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        width.is_multiple_of(2)
+    }
+}
+
+/// Dimension-aware capture pixel-format plan shared by parent orchestrator and worker.
+/// Falls back to `Bgra8` when planned `Nv12` dimensions are not aligned for the platform's
+/// NV12 GPU conversion path (for example `854x480` on Linux/macOS 4x2 tile shaders).
+pub fn planned_pixel_format_for_job(
+    capture: &CaptureConfig,
+    backend_is_gpu: bool,
+    width: u32,
+    height: u32,
+    cef_major: u32,
+    gpu_strings: &[String],
+) -> PixelFormat {
+    let planned =
+        planned_pixel_format_with_context(capture, backend_is_gpu, cef_major, gpu_strings);
+    if planned == PixelFormat::Nv12 && !nv12_capture_dimensions_supported(width, height) {
+        PixelFormat::Bgra8
+    } else {
+        planned
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptureBackendKind {
     CpuOnPaint,
@@ -576,6 +613,39 @@ mod amd_cef_guard_tests {
         assert_eq!(
             planned_pixel_format_with_context(&cfg, true, 158, &amd),
             planned_pixel_format(&cfg, true)
+        );
+    }
+
+    #[test]
+    fn planned_pixel_format_for_job_checks_nv12_dimension_alignment() {
+        let nvidia = gpu(&["NVIDIA GeForce RTX 4060"]);
+        let cfg = CaptureConfig::default();
+
+        assert!(nv12_capture_dimensions_supported(1280, 720));
+        assert!(nv12_capture_dimensions_supported(1920, 1080));
+        assert!(!nv12_capture_dimensions_supported(0, 720));
+        assert!(!nv12_capture_dimensions_supported(1280, 721));
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            // 854x480 is even, but 854 % 4 != 0 so 4x2 tile NV12 compute shaders cannot run.
+            assert!(!nv12_capture_dimensions_supported(854, 480));
+            assert_eq!(
+                planned_pixel_format_for_job(&cfg, true, 854, 480, 158, &nvidia),
+                PixelFormat::Bgra8
+            );
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert!(nv12_capture_dimensions_supported(854, 480));
+            assert_eq!(
+                planned_pixel_format_for_job(&cfg, true, 854, 480, 158, &nvidia),
+                PixelFormat::Nv12
+            );
+        }
+        assert_eq!(
+            planned_pixel_format_for_job(&cfg, true, 1280, 720, 158, &nvidia),
+            planned_pixel_format_with_context(&cfg, true, 158, &nvidia)
         );
     }
 }
