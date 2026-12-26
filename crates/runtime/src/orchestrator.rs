@@ -55,7 +55,7 @@ pub struct RenderSummary {
 pub struct CancellationHandle {
     cancelled: Arc<AtomicBool>,
     active_pgids: Mutex<Vec<i32>>,
-    active_ffmpeg_pid: Arc<Mutex<Option<u32>>>,
+    active_ffmpeg_pids: Arc<Mutex<Vec<u32>>>,
 }
 
 impl CancellationHandle {
@@ -75,15 +75,30 @@ impl CancellationHandle {
         self.active_pgids.lock().unwrap().retain(|&p| p != pgid);
     }
 
+    pub fn register_ffmpeg_pid(&self, pid: u32) {
+        self.active_ffmpeg_pids.lock().unwrap().push(pid);
+    }
+
+    pub fn unregister_ffmpeg_pid(&self, pid: u32) {
+        self.active_ffmpeg_pids
+            .lock()
+            .unwrap()
+            .retain(|&p| p != pid);
+    }
+
     pub fn set_ffmpeg_pid(&self, pid: Option<u32>) {
-        *self.active_ffmpeg_pid.lock().unwrap() = pid;
+        let mut guard = self.active_ffmpeg_pids.lock().unwrap();
+        guard.clear();
+        if let Some(p) = pid {
+            guard.push(p);
+        }
     }
 
     fn signal_all(&self, force: bool) {
         for pgid in self.active_pgids.lock().unwrap().clone() {
             platform::process::signal_process_group(pgid, force);
         }
-        if let Some(pid) = *self.active_ffmpeg_pid.lock().unwrap() {
+        for pid in self.active_ffmpeg_pids.lock().unwrap().clone() {
             platform::process::signal_pid(pid, force);
         }
     }
@@ -116,10 +131,15 @@ fn should_auto_fallback_on_caps_mismatch(
     expected_slot_bytes: usize,
     caps: &ActiveCaptureCaps,
 ) -> bool {
-    if mode != CaptureMode::Auto {
+    if mode != CaptureMode::Auto || caps.frame_bytes == 0 {
         return false;
     }
-    if caps.backend != "cpu-onpaint" || caps.pix_fmt != cef_rs_core::PixelFormat::Bgra8 {
+    if caps.backend != "cpu-onpaint"
+        || !matches!(
+            caps.pix_fmt,
+            cef_rs_core::PixelFormat::Bgra8 | cef_rs_core::PixelFormat::Yuv420p
+        )
+    {
         return false;
     }
     caps.pix_fmt != expected_pix_fmt
@@ -197,7 +217,7 @@ impl FirstFrameGuard {
     }
 }
 
-fn resolve_worker_and_cef(ctx: &RuntimeContext) -> RenderResult<(PathBuf, PathBuf)> {
+pub(crate) fn resolve_worker_and_cef(ctx: &RuntimeContext) -> RenderResult<(PathBuf, PathBuf)> {
     let worker = locate_worker_binary().ok_or_else(|| {
         StructuredError::new(
             ErrorCode::CefNotFound,
@@ -228,12 +248,12 @@ fn resolve_worker_and_cef(ctx: &RuntimeContext) -> RenderResult<(PathBuf, PathBu
     Ok((worker, cef_dir))
 }
 
-fn push_opt(args: &mut Vec<String>, flag: &str, val: impl ToString) {
+pub(crate) fn push_opt(args: &mut Vec<String>, flag: &str, val: impl ToString) {
     args.push(flag.to_string());
     args.push(val.to_string());
 }
 
-fn append_security_flags(args: &mut Vec<String>, policy: &SecurityPolicy) {
+pub(crate) fn append_security_flags(args: &mut Vec<String>, policy: &SecurityPolicy) {
     for origin in &policy.allow_origins {
         push_opt(args, "--allow-origin", origin);
     }
@@ -242,7 +262,7 @@ fn append_security_flags(args: &mut Vec<String>, policy: &SecurityPolicy) {
     }
 }
 
-fn append_capture_flags(args: &mut Vec<String>, capture: &CaptureConfig) {
+pub(crate) fn append_capture_flags(args: &mut Vec<String>, capture: &CaptureConfig) {
     push_opt(args, "--capture-mode", capture.capture_mode.as_str());
     push_opt(
         args,
@@ -302,12 +322,17 @@ pub fn run_preview_job_with_capture(
     append_security_flags(&mut args, &ctx.policy);
     append_capture_flags(&mut args, &capture);
 
+    let extra_env = if !job.backend.is_gpu() {
+        crate::chunked_render::cpu_worker_extra_env(false)
+    } else {
+        Vec::new()
+    };
     let started = Instant::now();
     let mut worker = spawn_worker(&WorkerSpawnSpec {
         worker_binary,
         cef_dir,
         args,
-        extra_env: Vec::new(),
+        extra_env,
         enable_cmd_pipe: false,
         shm_fd: None,
         shm_name: None,
@@ -695,6 +720,15 @@ pub fn run_render_job_with_capture(
     cancel: Arc<CancellationHandle>,
     on_progress: Option<ProgressCallback>,
 ) -> RenderResult<RenderSummary> {
+    if crate::chunked_render::should_use_chunked_render(job, &capture) {
+        return crate::chunked_render::run_chunked_render_job(
+            ctx,
+            job,
+            capture,
+            cancel,
+            on_progress,
+        );
+    }
     ensure_child_subreaper();
     let resolved_output = job.validate(&ctx.policy)?;
     let (worker_binary, cef_dir) = resolve_worker_and_cef(ctx)?;
@@ -732,6 +766,7 @@ pub fn run_render_job_with_capture(
             pixel_format: expected_pix_fmt,
             transparent: capture.transparent,
             alpha_codec: capture.alpha_codec,
+            ..FfmpegSpawnOptions::default()
         },
     )?;
     cancel.set_ffmpeg_pid(Some(ffmpeg.child_id()));
@@ -754,12 +789,17 @@ pub fn run_render_job_with_capture(
         ShmAttachment::Fd(fd) => (Some(fd), None),
         ShmAttachment::Name(name) => (None, Some(name)),
     };
+    let extra_env = if !job.backend.is_gpu() {
+        crate::chunked_render::cpu_worker_extra_env(false)
+    } else {
+        Vec::new()
+    };
     let started = Instant::now();
     let mut worker = match spawn_worker(&WorkerSpawnSpec {
         worker_binary,
         cef_dir,
         args,
-        extra_env: Vec::new(),
+        extra_env,
         enable_cmd_pipe: true,
         shm_fd,
         shm_name,
@@ -845,7 +885,7 @@ pub fn run_render_job_with_capture(
                         )));
                         break;
                     }
-                    if caps.pix_fmt != expected_pix_fmt {
+                    if caps.frame_bytes != 0 && caps.pix_fmt != expected_pix_fmt {
                         fatal_error = Some(protocol_violation(format!(
                             "Worker negotiated capture pixel format {:?}, but parent expects {:?}.",
                             caps.pix_fmt, expected_pix_fmt
@@ -1168,7 +1208,7 @@ pub fn run_render_job_with_capture(
     })
 }
 
-fn emit_terminal(
+pub(crate) fn emit_terminal(
     cb: &Option<ProgressCallback>,
     kind: ProgressEventKind,
     completed_frames: u32,

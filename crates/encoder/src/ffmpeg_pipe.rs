@@ -591,9 +591,9 @@ pub fn build_encoder_plan(
 /// Builds the FFmpeg arguments for `encoder` and the negotiated raw input pixel format.
 ///
 /// Full-range `Bgra8`/`Rgba8` inputs pass through `BASE_SCALE_FILTER` (`in_range=full -> out_range=tv`,
-/// BT.709). `Nv12` inputs from GPU accelerated capture are already BT.709 TV-range (`16..235`) and
-/// MUST skip `scale=in_range=full:out_range=tv` to avoid double color-range compression and
-/// redundant CPU `swscale` conversions.
+/// BT.709). `Nv12` and `Yuv420p` inputs are already BT.709 TV-range (`16..235`) and MUST skip
+/// `scale=in_range=full:out_range=tv` to avoid double color-range compression and redundant
+/// CPU `swscale` conversions.
 pub fn build_encoder_plan_for_pixel_format(
     encoder: Option<HwEncoder>,
     encoding: &EncodingConfig,
@@ -602,10 +602,11 @@ pub fn build_encoder_plan_for_pixel_format(
 ) -> EncoderPlan {
     let crf = encoding.crf.to_string();
     let is_nv12 = input_pix_fmt == PixelFormat::Nv12;
+    let is_tv_yuv = matches!(input_pix_fmt, PixelFormat::Nv12 | PixelFormat::Yuv420p);
     match encoder {
         None => EncoderPlan {
             pre_input_args: Vec::new(),
-            video_filter: if is_nv12 {
+            video_filter: if is_tv_yuv {
                 String::new()
             } else {
                 BASE_SCALE_FILTER.to_string()
@@ -620,11 +621,11 @@ pub fn build_encoder_plan_for_pixel_format(
                 "-x264-params".into(),
                 "open-gop=0:stitchable=1:scenecut=0".into(),
             ],
-            output_pix_fmt: if is_nv12 { None } else { Some("yuv420p") },
+            output_pix_fmt: if is_tv_yuv { None } else { Some("yuv420p") },
         },
         Some(HwEncoder::Nvenc) => EncoderPlan {
             pre_input_args: Vec::new(),
-            video_filter: if is_nv12 {
+            video_filter: if is_tv_yuv {
                 String::new()
             } else {
                 BASE_SCALE_FILTER.to_string()
@@ -655,7 +656,7 @@ pub fn build_encoder_plan_for_pixel_format(
                     .to_string_lossy()
                     .into_owned(),
             ],
-            video_filter: if is_nv12 {
+            video_filter: if is_tv_yuv {
                 "format=nv12,hwupload".to_string()
             } else {
                 format!("{BASE_SCALE_FILTER},format=nv12,hwupload")
@@ -672,7 +673,7 @@ pub fn build_encoder_plan_for_pixel_format(
         },
         Some(HwEncoder::Amf) => EncoderPlan {
             pre_input_args: Vec::new(),
-            video_filter: if is_nv12 {
+            video_filter: if is_tv_yuv {
                 String::new()
             } else {
                 BASE_SCALE_FILTER.to_string()
@@ -697,6 +698,8 @@ pub fn build_encoder_plan_for_pixel_format(
             pre_input_args: Vec::new(),
             video_filter: if is_nv12 {
                 String::new()
+            } else if input_pix_fmt == PixelFormat::Yuv420p {
+                "format=nv12".to_string()
             } else {
                 format!("{BASE_SCALE_FILTER},format=nv12")
             },
@@ -714,7 +717,7 @@ pub fn build_encoder_plan_for_pixel_format(
         },
         Some(HwEncoder::VideoToolbox) => EncoderPlan {
             pre_input_args: Vec::new(),
-            video_filter: if is_nv12 {
+            video_filter: if is_tv_yuv {
                 String::new()
             } else {
                 BASE_SCALE_FILTER.to_string()
@@ -882,6 +885,13 @@ pub struct FfmpegSpawnOptions {
     pub pixel_format: PixelFormat,
     pub transparent: bool,
     pub alpha_codec: AlphaCodec,
+    /// Optional explicit encoder thread cap (used by parallel multi-process chunk encoding).
+    pub encoder_threads: Option<u32>,
+    /// Emit raw Annex-B H.264 bitstream (`-f h264`) for lossless chunk concatenation.
+    pub raw_h264_output: bool,
+    /// Fixed closed-GOP keyframe interval with repeated SPS/PPS headers (`repeat-headers=1`)
+    /// so a persistent worker encoder can emit independently splittable chunks.
+    pub fixed_gop_frames: Option<u32>,
 }
 
 impl Default for FfmpegSpawnOptions {
@@ -890,6 +900,9 @@ impl Default for FfmpegSpawnOptions {
             pixel_format: PixelFormat::Bgra8,
             transparent: false,
             alpha_codec: AlphaCodec::Auto,
+            encoder_threads: None,
+            raw_h264_output: false,
+            fixed_gop_frames: None,
         }
     }
 }
@@ -1053,7 +1066,10 @@ impl FfmpegPipe {
             "-framerate",
             &fps_str,
         ]);
-        if options.pixel_format == PixelFormat::Nv12 {
+        if matches!(
+            options.pixel_format,
+            PixelFormat::Nv12 | PixelFormat::Yuv420p
+        ) {
             cmd.args([
                 "-color_range",
                 "tv",
@@ -1112,7 +1128,27 @@ impl FfmpegPipe {
             if !plan.video_filter.is_empty() {
                 cmd.args(["-vf", &plan.video_filter]);
             }
-            cmd.args(&plan.encoder_args);
+            if let Some(gop) = options.fixed_gop_frames.filter(|&g| g >= 1) {
+                let mut enc_args = plan.encoder_args.clone();
+                if let Some(pos) = enc_args.iter().position(|a| a == "-x264-params") {
+                    if let Some(val) = enc_args.get_mut(pos + 1) {
+                        if !val.contains("repeat-headers=1") {
+                            val.push_str(":repeat-headers=1");
+                        }
+                        if !val.contains("bframes=0") {
+                            val.push_str(":bframes=0");
+                        }
+                    }
+                }
+                cmd.args(&enc_args);
+                let gop_str = gop.to_string();
+                cmd.args(["-bf", "0", "-g", &gop_str, "-keyint_min", &gop_str]);
+            } else {
+                cmd.args(&plan.encoder_args);
+            }
+            if let Some(threads) = options.encoder_threads {
+                cmd.args(["-threads", &threads.max(1).to_string()]);
+            }
             if let Some(pix_fmt) = plan.output_pix_fmt {
                 cmd.args(["-pix_fmt", pix_fmt]);
             }
@@ -1125,11 +1161,17 @@ impl FfmpegPipe {
                 "bt709",
                 "-color_trc",
                 "bt709",
-                "-video_track_timescale",
-                &timescale,
-                "-movflags",
-                "+faststart",
             ]);
+            if options.raw_h264_output {
+                cmd.args(["-f", "h264"]);
+            } else {
+                cmd.args([
+                    "-video_track_timescale",
+                    &timescale,
+                    "-movflags",
+                    "+faststart",
+                ]);
+            }
         }
 
         if cfg.audio_path.is_some() {
@@ -1301,6 +1343,604 @@ impl FfmpegPipe {
         }
         let _ = std::fs::remove_file(&self.tmp_output_path);
     }
+}
+
+/// Finds byte offsets of every SPS NAL unit (`nal_unit_type == 7`) start code in an Annex-B
+/// H.264 elementary stream produced with `repeat-headers=1`, partitioning the stream into
+/// independent closed-GOP byte ranges `(start, end)`.
+pub fn split_annexb_sps_gops(data: &[u8]) -> Vec<(usize, usize)> {
+    let mut starts = Vec::new();
+    let len = data.len();
+    let mut i = 0usize;
+    while i + 3 < len {
+        // Match 4-byte start code `00 00 00 01` or 3-byte start code `00 00 01`.
+        if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 0 && i + 4 < len && data[i + 3] == 1 {
+                let nal_type = data[i + 4] & 0x1F;
+                if nal_type == 7 {
+                    starts.push(i);
+                }
+                i += 4;
+                continue;
+            } else if data[i + 2] == 1 {
+                let nal_type = data[i + 3] & 0x1F;
+                if nal_type == 7 {
+                    starts.push(i);
+                }
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let mut ranges = Vec::with_capacity(starts.len());
+    for idx in 0..starts.len() {
+        let start = starts[idx];
+        let end = starts.get(idx + 1).copied().unwrap_or(len);
+        ranges.push((start, end));
+    }
+    ranges
+}
+
+/// Losslessly reorders and muxes in-memory closed-GOP Annex-B H.264 buffers into one chronological
+/// faststart MP4 (`-c:v copy`, optional AAC audio, atomic rename).
+pub fn mux_h264_gop_buffers_to_mp4(
+    gop_chunks: &[(usize, Vec<u8>)],
+    total_chunks: usize,
+    fps: u32,
+    output_path: &Path,
+    audio_path: Option<&Path>,
+    duration_sec: Option<f64>,
+) -> RenderResult<()> {
+    if total_chunks == 0 {
+        return Err(enc_err(
+            ErrorCode::InvalidArguments,
+            "Cannot mux zero H.264 chunks.",
+            "Ensure total_frames >= 1.",
+            false,
+            None,
+        ));
+    }
+    let mut ordered: Vec<Option<&[u8]>> = vec![None; total_chunks];
+    for (chunk_idx, bytes) in gop_chunks {
+        if *chunk_idx >= total_chunks || ordered[*chunk_idx].is_some() {
+            return Err(enc_err(
+                ErrorCode::InternalError,
+                format!("Duplicate or out-of-range chunk index {chunk_idx} during muxing."),
+                "Internal chunk scheduler invariant violation.",
+                false,
+                None,
+            ));
+        }
+        ordered[*chunk_idx] = Some(bytes.as_slice());
+    }
+    let mut slices: Vec<&[u8]> = Vec::with_capacity(total_chunks);
+    for (idx, entry) in ordered.into_iter().enumerate() {
+        let Some(slice) = entry else {
+            return Err(enc_err(
+                ErrorCode::InternalError,
+                format!("Missing encoded chunk {idx}/{total_chunks} before MP4 muxing."),
+                "Retry the render.",
+                true,
+                None,
+            ));
+        };
+        slices.push(slice);
+    }
+    mux_h264_slices_to_mp4(&slices, fps, output_path, audio_path, duration_sec)
+}
+
+/// Losslessly reorders and muxes closed-GOP H.264 streams emitted by persistent parallel worker
+/// encoders into one chronological faststart MP4 (`-c:v copy`, optional AAC audio, atomic rename).
+///
+/// Each entry in `worker_streams` pairs a worker's Annex-B `.h264` file with the ordered list of
+/// logical `chunk_idx` values written into that stream.
+pub fn mux_h264_worker_streams_to_mp4(
+    worker_streams: &[(PathBuf, Vec<usize>)],
+    total_chunks: usize,
+    fps: u32,
+    output_path: &Path,
+    audio_path: Option<&Path>,
+    duration_sec: Option<f64>,
+) -> RenderResult<()> {
+    if total_chunks == 0 {
+        return Err(enc_err(
+            ErrorCode::InvalidArguments,
+            "Cannot mux zero H.264 chunks.",
+            "Ensure total_frames >= 1.",
+            false,
+            None,
+        ));
+    }
+
+    let mut buffers: Vec<Vec<u8>> = Vec::with_capacity(worker_streams.len());
+    let mut ordered: Vec<Option<(usize, usize, usize)>> = vec![None; total_chunks];
+
+    for (stream_path, chunk_ids) in worker_streams {
+        if chunk_ids.is_empty() {
+            continue;
+        }
+        let bytes = std::fs::read(stream_path).map_err(|err| {
+            enc_err(
+                ErrorCode::EncoderFailed,
+                format!(
+                    "Failed reading encoded H.264 stream '{}': {err}",
+                    stream_path.display()
+                ),
+                "Verify disk space and encoder health.",
+                true,
+                None,
+            )
+        })?;
+        let gops = split_annexb_sps_gops(&bytes);
+        if gops.len() != chunk_ids.len() {
+            return Err(enc_err(
+                ErrorCode::EncoderFailed,
+                format!(
+                    "Encoded H.264 stream '{}' contained {} GOP(s), expected {} for chunks {:?}.",
+                    stream_path.display(),
+                    gops.len(),
+                    chunk_ids.len(),
+                    chunk_ids
+                ),
+                "Ensure fixed closed-GOP keyframe interval matches chunk size.",
+                false,
+                None,
+            ));
+        }
+        let buf_idx = buffers.len();
+        buffers.push(bytes);
+        for (&chunk_idx, &(start, end)) in chunk_ids.iter().zip(gops.iter()) {
+            if chunk_idx >= total_chunks || ordered[chunk_idx].is_some() {
+                return Err(enc_err(
+                    ErrorCode::InternalError,
+                    format!("Duplicate or out-of-range chunk index {chunk_idx} during muxing."),
+                    "Internal chunk scheduler invariant violation.",
+                    false,
+                    None,
+                ));
+            }
+            ordered[chunk_idx] = Some((buf_idx, start, end));
+        }
+    }
+
+    let mut slices: Vec<&[u8]> = Vec::with_capacity(total_chunks);
+    for (idx, entry) in ordered.into_iter().enumerate() {
+        let Some((buf_idx, start, end)) = entry else {
+            return Err(enc_err(
+                ErrorCode::InternalError,
+                format!("Missing encoded chunk {idx}/{total_chunks} before MP4 muxing."),
+                "Retry the render.",
+                true,
+                None,
+            ));
+        };
+        slices.push(&buffers[buf_idx][start..end]);
+    }
+    mux_h264_slices_to_mp4(&slices, fps, output_path, audio_path, duration_sec)
+}
+
+fn mux_h264_slices_to_mp4(
+    slices: &[&[u8]],
+    fps: u32,
+    output_path: &Path,
+    audio_path: Option<&Path>,
+    duration_sec: Option<f64>,
+) -> RenderResult<()> {
+    if slices.is_empty() {
+        return Err(enc_err(
+            ErrorCode::InvalidArguments,
+            "Cannot mux zero H.264 chunks.",
+            "Ensure total_frames >= 1.",
+            false,
+            None,
+        ));
+    }
+    if fps == 0 {
+        return Err(enc_err(
+            ErrorCode::InvalidArguments,
+            "FFmpeg muxer requires fps > 0.",
+            "Specify a positive --fps value.",
+            false,
+            None,
+        ));
+    }
+
+    let tmp_output_path = unique_temp_output_path_for(output_path);
+    let fps_str = fps.to_string();
+    let timescale = ((fps as u64) * 1000).to_string();
+
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-nostats",
+        "-hide_banner",
+        "-loglevel",
+        "warning",
+        "-r",
+        &fps_str,
+        "-f",
+        "h264",
+        "-i",
+        "pipe:0",
+    ]);
+    if let Some(audio) = audio_path {
+        if let Some(dur) = duration_sec {
+            cmd.args(["-t", &format!("{dur:.6}")]);
+        }
+        cmd.arg("-i").arg(audio);
+    }
+    cmd.args([
+        "-c:v",
+        "copy",
+        "-color_range",
+        "tv",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-video_track_timescale",
+        &timescale,
+        "-movflags",
+        "+faststart",
+    ]);
+    if audio_path.is_some() {
+        cmd.args([
+            "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k",
+        ]);
+    } else {
+        cmd.arg("-an");
+    }
+    cmd.arg(&tmp_output_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|err| {
+        let code = if err.kind() == std::io::ErrorKind::NotFound {
+            ErrorCode::FfmpegNotFound
+        } else {
+            ErrorCode::EncoderFailed
+        };
+        enc_err(
+            code,
+            format!("Failed to spawn ffmpeg muxer: {err}"),
+            "Ensure ffmpeg is installed in PATH.",
+            false,
+            None,
+        )
+    })?;
+    let stdin = child.stdin.take().ok_or_else(|| {
+        enc_err(
+            ErrorCode::EncoderFailed,
+            "Failed to acquire stdin pipe for ffmpeg muxer.",
+            "Inspect OS fd limits.",
+            true,
+            None,
+        )
+    })?;
+    let stderr = child.stderr.take();
+    let stderr_thread = std::thread::spawn(move || drain_bounded_stderr(stderr));
+
+    let mut write_err: Option<String> = None;
+    {
+        let mut writer = BufWriter::with_capacity(256 * 1024, stdin);
+        for slice in slices {
+            if let Err(err) = writer.write_all(slice) {
+                write_err = Some(format!(
+                    "Failed streaming reordered H.264 GOP into ffmpeg muxer: {err}"
+                ));
+                break;
+            }
+        }
+        if write_err.is_none() {
+            if let Err(err) = writer.flush() {
+                write_err = Some(format!("Failed flushing concatenated H.264 stream: {err}"));
+            }
+        }
+    }
+
+    let timeout = configured_ffmpeg_finish_timeout();
+    let deadline = Instant::now() + timeout;
+    let mut poll = Duration::from_millis(2);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let stderr_log = stderr_thread.join().unwrap_or_default();
+                    let _ = std::fs::remove_file(&tmp_output_path);
+                    return Err(enc_err(
+                        ErrorCode::EncoderFailed,
+                        format!(
+                            "FFmpeg muxer did not exit within {}ms: {}",
+                            timeout.as_millis(),
+                            stderr_log.trim()
+                        ),
+                        "Verify disk space and FFmpeg health.",
+                        true,
+                        None,
+                    ));
+                }
+                std::thread::sleep(poll);
+                poll = (poll * 2).min(Duration::from_millis(25));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_thread.join();
+                let _ = std::fs::remove_file(&tmp_output_path);
+                return Err(enc_err(
+                    ErrorCode::EncoderFailed,
+                    format!("Failed waiting on ffmpeg muxer: {err}"),
+                    "Retry the render.",
+                    true,
+                    None,
+                ));
+            }
+        }
+    };
+    let stderr_log = stderr_thread.join().unwrap_or_default();
+    if let Some(msg) = write_err {
+        let _ = std::fs::remove_file(&tmp_output_path);
+        return Err(enc_err(
+            ErrorCode::EncoderFailed,
+            format!("{msg}: {}", stderr_log.trim()),
+            "Verify disk space and FFmpeg health.",
+            true,
+            None,
+        ));
+    }
+    if !status.success() {
+        let _ = std::fs::remove_file(&tmp_output_path);
+        return Err(enc_err(
+            ErrorCode::EncoderFailed,
+            format!(
+                "FFmpeg muxer exited with status {status}: {}",
+                stderr_log.trim()
+            ),
+            "Verify FFmpeg supports H.264 stream copy and MP4 muxing.",
+            false,
+            None,
+        ));
+    }
+    std::fs::rename(&tmp_output_path, output_path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp_output_path);
+        enc_err(
+            ErrorCode::EncoderFailed,
+            format!(
+                "Failed atomically moving muxed MP4 '{}' -> '{}': {err}",
+                tmp_output_path.display(),
+                output_path.display()
+            ),
+            "Verify output directory permissions and free disk space.",
+            false,
+            None,
+        )
+    })?;
+    Ok(())
+}
+
+/// Losslessly concatenates ordered Annex-B raw H.264 chunk files into a single faststart MP4
+/// (with optional AAC audio mux and atomic rename). Zero re-encoding occurs (`-c:v copy`).
+pub fn mux_h264_chunks_to_mp4(
+    chunk_paths: &[PathBuf],
+    fps: u32,
+    output_path: &Path,
+    audio_path: Option<&Path>,
+    duration_sec: Option<f64>,
+) -> RenderResult<()> {
+    if chunk_paths.is_empty() {
+        return Err(enc_err(
+            ErrorCode::InvalidArguments,
+            "Cannot mux zero H.264 chunk files.",
+            "Ensure total_frames >= 1.",
+            false,
+            None,
+        ));
+    }
+    if fps == 0 {
+        return Err(enc_err(
+            ErrorCode::InvalidArguments,
+            "FFmpeg muxer requires fps > 0.",
+            "Specify a positive --fps value.",
+            false,
+            None,
+        ));
+    }
+    let tmp_output_path = unique_temp_output_path_for(output_path);
+    let fps_str = fps.to_string();
+    let timescale = ((fps as u64) * 1000).to_string();
+
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-nostats",
+        "-hide_banner",
+        "-loglevel",
+        "warning",
+        "-r",
+        &fps_str,
+        "-f",
+        "h264",
+        "-i",
+        "pipe:0",
+    ]);
+    if let Some(audio) = audio_path {
+        if let Some(dur) = duration_sec {
+            cmd.args(["-t", &format!("{dur:.6}")]);
+        }
+        cmd.arg("-i").arg(audio);
+    }
+    cmd.args([
+        "-c:v",
+        "copy",
+        "-color_range",
+        "tv",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-video_track_timescale",
+        &timescale,
+        "-movflags",
+        "+faststart",
+    ]);
+    if audio_path.is_some() {
+        cmd.args([
+            "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k",
+        ]);
+    } else {
+        cmd.arg("-an");
+    }
+    cmd.arg(&tmp_output_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|err| {
+        let code = if err.kind() == std::io::ErrorKind::NotFound {
+            ErrorCode::FfmpegNotFound
+        } else {
+            ErrorCode::EncoderFailed
+        };
+        enc_err(
+            code,
+            format!("Failed to spawn ffmpeg muxer: {err}"),
+            "Ensure ffmpeg is installed in PATH.",
+            false,
+            None,
+        )
+    })?;
+    let stdin = child.stdin.take().ok_or_else(|| {
+        enc_err(
+            ErrorCode::EncoderFailed,
+            "Failed to acquire stdin pipe for ffmpeg muxer.",
+            "Inspect OS fd limits.",
+            true,
+            None,
+        )
+    })?;
+    let stderr = child.stderr.take();
+    let stderr_thread = std::thread::spawn(move || drain_bounded_stderr(stderr));
+
+    let mut write_err: Option<String> = None;
+    {
+        let mut writer = BufWriter::with_capacity(256 * 1024, stdin);
+        for chunk in chunk_paths {
+            match std::fs::File::open(chunk) {
+                Ok(mut file) => {
+                    if let Err(err) = std::io::copy(&mut file, &mut writer) {
+                        write_err = Some(format!(
+                            "Failed streaming chunk '{}' into ffmpeg muxer: {err}",
+                            chunk.display()
+                        ));
+                        break;
+                    }
+                }
+                Err(err) => {
+                    write_err = Some(format!(
+                        "Failed opening encoded chunk '{}' for muxing: {err}",
+                        chunk.display()
+                    ));
+                    break;
+                }
+            }
+        }
+        if write_err.is_none() {
+            if let Err(err) = writer.flush() {
+                write_err = Some(format!("Failed flushing concatenated H.264 stream: {err}"));
+            }
+        }
+    }
+
+    let timeout = configured_ffmpeg_finish_timeout();
+    let deadline = Instant::now() + timeout;
+    let mut poll = Duration::from_millis(2);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let stderr_log = stderr_thread.join().unwrap_or_default();
+                    let _ = std::fs::remove_file(&tmp_output_path);
+                    return Err(enc_err(
+                        ErrorCode::EncoderFailed,
+                        format!(
+                            "FFmpeg muxer did not exit within {}ms: {}",
+                            timeout.as_millis(),
+                            stderr_log.trim()
+                        ),
+                        "Verify disk space and FFmpeg health.",
+                        true,
+                        None,
+                    ));
+                }
+                std::thread::sleep(poll);
+                poll = (poll * 2).min(Duration::from_millis(25));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_thread.join();
+                let _ = std::fs::remove_file(&tmp_output_path);
+                return Err(enc_err(
+                    ErrorCode::EncoderFailed,
+                    format!("Failed waiting on ffmpeg muxer: {err}"),
+                    "Retry the render.",
+                    true,
+                    None,
+                ));
+            }
+        }
+    };
+    let stderr_log = stderr_thread.join().unwrap_or_default();
+    if let Some(msg) = write_err {
+        let _ = std::fs::remove_file(&tmp_output_path);
+        return Err(enc_err(
+            ErrorCode::EncoderFailed,
+            format!("{msg}: {}", stderr_log.trim()),
+            "Verify disk space and FFmpeg health.",
+            true,
+            None,
+        ));
+    }
+    if !status.success() {
+        let _ = std::fs::remove_file(&tmp_output_path);
+        return Err(enc_err(
+            ErrorCode::EncoderFailed,
+            format!(
+                "FFmpeg muxer exited with status {status}: {}",
+                stderr_log.trim()
+            ),
+            "Verify FFmpeg supports H.264 stream copy and MP4 muxing.",
+            false,
+            None,
+        ));
+    }
+    std::fs::rename(&tmp_output_path, output_path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp_output_path);
+        enc_err(
+            ErrorCode::EncoderFailed,
+            format!(
+                "Failed atomically moving muxed MP4 '{}' -> '{}': {err}",
+                tmp_output_path.display(),
+                output_path.display()
+            ),
+            "Verify output directory permissions and free disk space.",
+            false,
+            None,
+        )
+    })?;
+    Ok(())
 }
 
 impl FrameSink for FfmpegPipe {
@@ -1916,6 +2556,7 @@ mod tests {
                 pixel_format: PixelFormat::Nv12,
                 transparent: false,
                 alpha_codec: AlphaCodec::Auto,
+                ..FfmpegSpawnOptions::default()
             },
         )
         .unwrap();
@@ -1948,5 +2589,70 @@ mod tests {
             235,
             "white TV-range luma must stay 235 (not crushed to ~218)"
         );
+    }
+
+    #[test]
+    fn split_annexb_sps_gops_partitions_3_and_4_byte_start_codes() {
+        let mut stream = Vec::new();
+        // GOP 0: 4-byte start code SPS (0x67) + PPS (0x68) + IDR (0x65)
+        stream.extend_from_slice(&[
+            0, 0, 0, 1, 0x67, 0xAA, 0, 0, 0, 1, 0x68, 0xBB, 0, 0, 0, 1, 0x65, 0xCC,
+        ]);
+        let gop1_start = stream.len();
+        // GOP 1: 3-byte start code SPS (0x27 -> nal_type 7) + IDR
+        stream.extend_from_slice(&[0, 0, 1, 0x27, 0xDD, 0, 0, 1, 0x65, 0xEE]);
+        let gops = split_annexb_sps_gops(&stream);
+        assert_eq!(gops, vec![(0, gop1_start), (gop1_start, stream.len())]);
+    }
+
+    #[test]
+    fn mux_h264_gop_buffers_reorders_out_of_order_chunks_cleanly() {
+        let ffmpeg_ok = Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ffmpeg_ok {
+            return;
+        }
+        let w = 64u32;
+        let h = 48u32;
+        let y_len = (w * h) as usize;
+        let uv_len = ((w / 2) * (h / 2)) as usize;
+        let make_chunk = |luma: u8| -> Vec<u8> {
+            let mut enc = crate::FastH264Encoder::new(w, h, 30, 20, 2).unwrap();
+            let mut yuv = vec![128u8; y_len + 2 * uv_len];
+            yuv[..y_len].fill(luma);
+            let mut buf = Vec::new();
+            enc.encode_frame(&yuv, &mut buf);
+            enc.encode_frame(&yuv, &mut buf);
+            buf
+        };
+        // Supply chunks out of order (chunk 1 before chunk 0) and verify chronological muxing.
+        let chunk0 = make_chunk(40);
+        let chunk1 = make_chunk(200);
+        let dir = tempfile::tempdir().unwrap();
+        let out_mp4 = dir.path().join("reordered.mp4");
+        mux_h264_gop_buffers_to_mp4(&[(1, chunk1), (0, chunk0)], 2, 30, &out_mp4, None, None)
+            .unwrap();
+
+        let decoded = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&out_mp4)
+            .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
+            .output()
+            .unwrap();
+        assert!(decoded.status.success());
+        assert!(
+            decoded.stderr.is_empty(),
+            "stderr: {}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let frame_bytes = y_len + 2 * uv_len;
+        assert_eq!(decoded.stdout.len(), frame_bytes * 4);
+        // Frames 0..2 come from chunk 0 (dark ~40); frames 2..4 come from chunk 1 (bright ~200).
+        assert!(decoded.stdout[0] < 60);
+        assert!(decoded.stdout[frame_bytes * 2] > 180);
     }
 }

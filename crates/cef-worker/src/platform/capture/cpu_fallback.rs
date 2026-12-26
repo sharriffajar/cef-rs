@@ -1,3 +1,4 @@
+use super::yuv420p::bgra_to_yuv420p_bt709_tv;
 use super::{sentinel_pixel_is_opaque, unpremultiply_bgra_to_bgra, AcceleratedCaptureBackend};
 use crate::shm::WorkerShm;
 use cef_rs_core::{AlphaMode, CaptureConfig, ErrorCode, RenderResult, StructuredError};
@@ -39,9 +40,10 @@ impl AcceleratedCaptureBackend for CpuOnPaintBackend {
         slot_id: usize,
         config: &CaptureConfig,
     ) -> RenderResult<()> {
-        let logical_len = shm
-            .width()
-            .checked_mul(shm.height())
+        let width = shm.width();
+        let height = shm.height();
+        let logical_len = (width as usize)
+            .checked_mul(height as usize)
             .and_then(|px| px.checked_mul(4))
             .ok_or_else(|| {
                 StructuredError::new(
@@ -50,7 +52,7 @@ impl AcceleratedCaptureBackend for CpuOnPaintBackend {
                     "Reduce resolution.",
                     false,
                 )
-            })? as usize;
+            })?;
         let frame = paint.get(..logical_len).ok_or_else(|| {
             StructuredError::new(
                 ErrorCode::InternalError,
@@ -59,10 +61,23 @@ impl AcceleratedCaptureBackend for CpuOnPaintBackend {
                 false,
             )
         })?;
+        let yuv420p_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(3))
+            .map(|b| b / 2);
+        if !config.transparent
+            && width.is_multiple_of(2)
+            && height.is_multiple_of(2)
+            && yuv420p_len == Some(shm.slot_bytes())
+        {
+            return shm.with_slot_mut(slot_id, |dst| {
+                bgra_to_yuv420p_bt709_tv(frame, width, height, dst);
+            });
+        }
         if config.transparent && config.alpha_mode == AlphaMode::Straight {
-            let mut straight = vec![0u8; logical_len];
-            unpremultiply_bgra_to_bgra(frame, &mut straight);
-            shm.write_slot(slot_id, &straight)
+            shm.with_slot_mut(slot_id, |dst| {
+                unpremultiply_bgra_to_bgra(frame, dst);
+            })
         } else {
             shm.write_slot(slot_id, frame)
         }

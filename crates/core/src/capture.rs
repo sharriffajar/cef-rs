@@ -171,6 +171,7 @@ impl FromStr for AlphaCodec {
 #[serde(rename_all = "lowercase")]
 pub enum PixelFormat {
     Nv12,
+    Yuv420p,
     #[default]
     Bgra8,
     Rgba8,
@@ -179,23 +180,23 @@ pub enum PixelFormat {
 impl PixelFormat {
     pub const fn bytes_per_pixel_numerator(self) -> usize {
         match self {
-            Self::Nv12 => 3,
+            Self::Nv12 | Self::Yuv420p => 3,
             Self::Bgra8 | Self::Rgba8 => 8,
         }
     }
 
     pub const fn bytes_per_pixel_denominator(self) -> usize {
         match self {
-            Self::Nv12 => 2,
+            Self::Nv12 | Self::Yuv420p => 2,
             Self::Bgra8 | Self::Rgba8 => 2,
         }
     }
 
-    /// Byte size of one frame slot for this format (`W*H*3/2` for NV12, `W*H*4` for BGRA/RGBA).
+    /// Byte size of one frame slot for this format (`W*H*3/2` for NV12/YUV420p, `W*H*4` for BGRA/RGBA).
     pub fn frame_bytes(self, width: u32, height: u32) -> Option<usize> {
         let pixels = (width as usize).checked_mul(height as usize)?;
         match self {
-            Self::Nv12 => pixels.checked_mul(3).map(|bytes| bytes / 2),
+            Self::Nv12 | Self::Yuv420p => pixels.checked_mul(3).map(|bytes| bytes / 2),
             Self::Bgra8 | Self::Rgba8 => pixels.checked_mul(4),
         }
     }
@@ -203,6 +204,7 @@ impl PixelFormat {
     pub const fn ffmpeg_name(self) -> &'static str {
         match self {
             Self::Nv12 => "nv12",
+            Self::Yuv420p => "yuv420p",
             Self::Bgra8 => "bgra",
             Self::Rgba8 => "rgba",
         }
@@ -211,6 +213,7 @@ impl PixelFormat {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Nv12 => "nv12",
+            Self::Yuv420p => "yuv420p",
             Self::Bgra8 => "bgra8",
             Self::Rgba8 => "rgba8",
         }
@@ -369,8 +372,11 @@ pub fn nv12_capture_dimensions_supported(width: u32, height: u32) -> bool {
 }
 
 /// Dimension-aware capture pixel-format plan shared by parent orchestrator and worker.
-/// Falls back to `Bgra8` when planned `Nv12` dimensions are not aligned for the platform's
-/// NV12 GPU conversion path (for example `854x480` on Linux/macOS 4x2 tile shaders).
+///
+/// - GPU capture uses `Nv12` when aligned for the platform's GPU conversion path.
+/// - Opaque even-dimension CPU capture uses `Yuv420p` (converted via SIMD directly into SHM
+///   inside the worker) to cut IPC/pipe bandwidth 2.67x and bypass FFmpeg `swscale`.
+/// - Transparent or odd-dimension captures keep `Bgra8`.
 pub fn planned_pixel_format_for_job(
     capture: &CaptureConfig,
     backend_is_gpu: bool,
@@ -381,10 +387,22 @@ pub fn planned_pixel_format_for_job(
 ) -> PixelFormat {
     let planned =
         planned_pixel_format_with_context(capture, backend_is_gpu, cef_major, gpu_strings);
-    if planned == PixelFormat::Nv12 && !nv12_capture_dimensions_supported(width, height) {
-        PixelFormat::Bgra8
+    let resolved =
+        if planned == PixelFormat::Nv12 && !nv12_capture_dimensions_supported(width, height) {
+            PixelFormat::Bgra8
+        } else {
+            planned
+        };
+    if resolved == PixelFormat::Bgra8
+        && !capture.transparent
+        && width > 0
+        && height > 0
+        && width.is_multiple_of(2)
+        && height.is_multiple_of(2)
+    {
+        PixelFormat::Yuv420p
     } else {
-        planned
+        resolved
     }
 }
 
@@ -626,10 +644,19 @@ mod amd_cef_guard_tests {
 
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            // 854x480 is even, but 854 % 4 != 0 so 4x2 tile NV12 compute shaders cannot run.
+            // 854x480 is even, but 854 % 4 != 0 so 4x2 tile NV12 compute shaders cannot run;
+            // opaque CPU capture upgrades to planar Yuv420p.
             assert!(!nv12_capture_dimensions_supported(854, 480));
             assert_eq!(
                 planned_pixel_format_for_job(&cfg, true, 854, 480, 158, &nvidia),
+                PixelFormat::Yuv420p
+            );
+            let transparent = CaptureConfig {
+                transparent: true,
+                ..cfg.clone()
+            };
+            assert_eq!(
+                planned_pixel_format_for_job(&transparent, true, 854, 480, 158, &nvidia),
                 PixelFormat::Bgra8
             );
         }
@@ -641,9 +668,13 @@ mod amd_cef_guard_tests {
                 PixelFormat::Nv12
             );
         }
+        let expected_1280 = match planned_pixel_format_with_context(&cfg, true, 158, &nvidia) {
+            PixelFormat::Bgra8 => PixelFormat::Yuv420p,
+            other => other,
+        };
         assert_eq!(
             planned_pixel_format_for_job(&cfg, true, 1280, 720, 158, &nvidia),
-            planned_pixel_format_with_context(&cfg, true, 158, &nvidia)
+            expected_1280
         );
     }
 }

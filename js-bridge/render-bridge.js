@@ -10,7 +10,6 @@
   let rafFlushScheduled = false;
   let rafPassesThisFrame = 0;
   const MAX_RAF_PASSES = 8;
-  const nativeRaf = window.requestAnimationFrame.bind(window);
   const nativeLog = console.log.bind(console);
   const nativeError = console.error.bind(console);
 
@@ -62,60 +61,48 @@
   const frameSentinelToken = (frame) => {
     return ((((frame >>> 0) + 1) & 0xFFFFFF) || 1) >>> 0;
   };
-  const paintFrameSentinel = (frame) => {
+  const ensureFrameSentinel = () => {
     const root = document.body || document.documentElement;
-    if (!root) return;
+    if (!root) return null;
     if (!frameSentinel || !frameSentinel.isConnected) {
       frameSentinel = document.createElement("div");
       frameSentinel.setAttribute("aria-hidden", "true");
       frameSentinel.setAttribute("data-cef-rs-frame-sentinel", "1");
+      const top = Math.max(0, Math.round(nativeViewportHeight()) - SENTINEL_ROWS);
+      setImportantStyle(frameSentinel, "position", "fixed");
+      setImportantStyle(frameSentinel, "left", "0px");
+      setImportantStyle(frameSentinel, "top", `${top}px`);
+      setImportantStyle(frameSentinel, "width", "4px");
+      setImportantStyle(frameSentinel, "height", "1px");
+      setImportantStyle(frameSentinel, "min-width", "0");
+      setImportantStyle(frameSentinel, "min-height", "0");
+      setImportantStyle(frameSentinel, "max-width", "4px");
+      setImportantStyle(frameSentinel, "max-height", "1px");
+      setImportantStyle(frameSentinel, "padding", "0");
+      setImportantStyle(frameSentinel, "margin", "0");
+      setImportantStyle(frameSentinel, "border", "0");
+      setImportantStyle(frameSentinel, "box-shadow", "none");
+      setImportantStyle(frameSentinel, "transform", "none");
+      setImportantStyle(frameSentinel, "opacity", "1");
+      setImportantStyle(frameSentinel, "visibility", "visible");
+      setImportantStyle(frameSentinel, "display", "block");
+      setImportantStyle(frameSentinel, "pointer-events", "none");
+      setImportantStyle(frameSentinel, "z-index", "2147483647");
       root.appendChild(frameSentinel);
     }
+    return frameSentinel;
+  };
+  const paintFrameSentinel = (frame) => {
+    const el = ensureFrameSentinel();
+    if (!el) return;
     const token = frameSentinelToken(frame);
     const r = token & 0xFF;
     const g = (token >>> 8) & 0xFF;
     const b = (token >>> 16) & 0xFF;
-    const top = Math.max(0, Math.round(nativeViewportHeight()) - SENTINEL_ROWS);
-    setImportantStyle(frameSentinel, "position", "fixed");
-    setImportantStyle(frameSentinel, "left", "0px");
-    setImportantStyle(frameSentinel, "top", `${top}px`);
-    setImportantStyle(frameSentinel, "width", "4px");
-    setImportantStyle(frameSentinel, "height", "1px");
-    setImportantStyle(frameSentinel, "min-width", "0");
-    setImportantStyle(frameSentinel, "min-height", "0");
-    setImportantStyle(frameSentinel, "max-width", "4px");
-    setImportantStyle(frameSentinel, "max-height", "1px");
-    setImportantStyle(frameSentinel, "padding", "0");
-    setImportantStyle(frameSentinel, "margin", "0");
-    setImportantStyle(frameSentinel, "border", "0");
-    setImportantStyle(frameSentinel, "box-shadow", "none");
-    setImportantStyle(frameSentinel, "transform", "none");
-    setImportantStyle(frameSentinel, "opacity", "1");
-    setImportantStyle(frameSentinel, "visibility", "visible");
-    setImportantStyle(frameSentinel, "display", "block");
-    setImportantStyle(frameSentinel, "pointer-events", "none");
-    setImportantStyle(frameSentinel, "z-index", "2147483647");
     // Explicit alpha=1 keeps the sentinel strip opaque in transparent mode so RGB_premul == RGB_straight.
-    setImportantStyle(frameSentinel, "background-color", `rgba(${r}, ${g}, ${b}, 1)`);
-    frameSentinel.setAttribute("data-cef-rs-frame", String(frame));
-  };
-
-  let damageSentinel = null;
-  let damageToggle = false;
-  const markCompositorDamage = () => {
-    const root = document.body || document.documentElement;
-    if (!root) return;
-    if (!damageSentinel || !damageSentinel.isConnected) {
-      damageSentinel = document.createElement("div");
-      damageSentinel.setAttribute("aria-hidden", "true");
-      damageSentinel.style.cssText =
-        "position:fixed;left:0;top:0;width:1px;height:1px;pointer-events:none;z-index:-2147483648;background:#000;";
-      root.appendChild(damageSentinel);
-    }
-    damageToggle = !damageToggle;
-    // Alpha 0.001 vs 0.0015 both quantize to 0 in 8-bit BGRA (zero visual change)
-    // while guaranteeing a non-empty Blink/Viz paint commit even on 100% static hold frames.
-    damageSentinel.style.opacity = damageToggle ? "0.001" : "0.0015";
+    // Changing the sentinel color every frame also guarantees a non-empty Blink/Viz paint commit
+    // without dirtying (0, 0) and inflating the viewport damage bounding box.
+    setImportantStyle(el, "background-color", `rgba(${r}, ${g}, ${b}, 1)`);
   };
 
   const flushRafQueue = () => {
@@ -164,7 +151,7 @@
       nativeLog("__CEF_BRIDGE_READY__");
     },
 
-    async seekFrame(frame, fps, totalFrames = null) {
+    seekFrame(frame, fps, totalFrames = null) {
       if (!userSeekHandler) {
         nativeError("__CEF_BRIDGE_ERROR__:init:no_handler");
         return;
@@ -173,39 +160,61 @@
       activeVirtualTs = (frame * 1000) / fps;
       rafPassesThisFrame = 0;
       seekingActive = true;
-      try {
-        if (!fontsReadyLatched && document.fonts && document.fonts.ready) {
-          await document.fonts.ready;
-          fontsReadyLatched = true;
-        }
-        await userSeekHandler(frame, fps, totalFrames);
-        for (let i = 0; rafQueue.length > 0 && rafPassesThisFrame < MAX_RAF_PASSES && i < MAX_RAF_PASSES; i++) {
-          flushRafQueue();
-          await new Promise((r) => setTimeout(r, 0));
-        }
+      const finishSync = () => {
         if (glContext) {
-          // Submit WebGL commands without a hard CPU-GPU pipeline stall; token validation
-          // guarantees only the matching frame is accepted.
           glContext.flush();
         }
-        markCompositorDamage();
         paintFrameSentinel(frame);
-        if (document.documentElement) void document.documentElement.offsetHeight;
-        // Two-phase Blink/Viz commit barrier (seeked/commit BeginFrames drive each rAF).
-        await new Promise((resolve) => {
-          nativeRaf(() => {
-            nativeRaf(resolve);
-            nativeLog(`__CEF_FRAME_COMMIT__:${frame}`);
-          });
-          nativeLog(`__CEF_FRAME_SEEKED__:${frame}`);
-        });
-        nativeLog(`__CEF_FRAME_READY__:${frame}`);
-      } catch (err) {
-        nativeError(`__CEF_BRIDGE_ERROR__:${frame}:${err?.message || err}`);
-      } finally {
         seekingActive = false;
         activeFrame = null;
+        nativeLog(`__CEF_FRAME_READY__:${frame}`);
+      };
+      // Fast synchronous path (zero Promise/microtask allocations when fonts are latched
+      // and onSeekFrame is synchronous with no queued rAF callbacks).
+      if (fontsReadyLatched) {
+        try {
+          const res = userSeekHandler(frame, fps, totalFrames);
+          if (!(res && typeof res.then === "function") && rafQueue.length === 0) {
+            finishSync();
+            return;
+          }
+          Promise.resolve(res).then(async () => {
+            for (let i = 0; rafQueue.length > 0 && rafPassesThisFrame < MAX_RAF_PASSES && i < MAX_RAF_PASSES; i++) {
+              flushRafQueue();
+              await new Promise((r) => setTimeout(r, 0));
+            }
+            finishSync();
+          }).catch((err) => {
+            seekingActive = false;
+            activeFrame = null;
+            nativeError(`__CEF_BRIDGE_ERROR__:${frame}:${err?.message || err}`);
+          });
+          return;
+        } catch (err) {
+          seekingActive = false;
+          activeFrame = null;
+          nativeError(`__CEF_BRIDGE_ERROR__:${frame}:${err?.message || err}`);
+          return;
+        }
       }
+      (async () => {
+        try {
+          if (document.fonts && document.fonts.ready) {
+            await document.fonts.ready;
+          }
+          fontsReadyLatched = true;
+          await userSeekHandler(frame, fps, totalFrames);
+          for (let i = 0; rafQueue.length > 0 && rafPassesThisFrame < MAX_RAF_PASSES && i < MAX_RAF_PASSES; i++) {
+            flushRafQueue();
+            await new Promise((r) => setTimeout(r, 0));
+          }
+          finishSync();
+        } catch (err) {
+          seekingActive = false;
+          activeFrame = null;
+          nativeError(`__CEF_BRIDGE_ERROR__:${frame}:${err?.message || err}`);
+        }
+      })();
     },
   };
 })();
