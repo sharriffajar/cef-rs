@@ -21,7 +21,7 @@ use std::sync::Arc;
 #[command(
     name = "cef-rs-renderer",
     version,
-    about = "AI-first deterministic headless Three.js, WebGL, and Remotion renderer (Rust + CEF OSR)"
+    about = "AI-first deterministic headless HTML/CSS/SVG/Canvas/WebGL2 renderer (Rust + CEF OSR)"
 )]
 pub struct Cli {
     #[command(subcommand)]

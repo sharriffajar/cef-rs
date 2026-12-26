@@ -46,7 +46,7 @@ impl CefRendererMcpServer {
     }
 
     #[tool(
-        description = "Deterministically render 1 to 64 PNG preview frames from a Three.js, WebGL, or Remotion scene."
+        description = "Deterministically render 1 to 64 PNG preview frames from an HTML, CSS, SVG, Canvas, or WebGL2 scene."
     )]
     async fn render_frame(
         &self,
@@ -102,7 +102,7 @@ impl ServerHandler for CefRendererMcpServer {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "Deterministic headless Three.js/WebGL and Remotion renderer. Use doctor to verify environment readiness, render_frame for quick previews, and start_render_job + get_render_status for full MP4 renders.",
+                "Deterministic headless HTML/CSS/SVG/Canvas/WebGL2 renderer. Use doctor to verify environment readiness, render_frame for quick previews, and start_render_job + get_render_status for full MP4 renders.",
             )
     }
 }

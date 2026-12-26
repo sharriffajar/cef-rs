@@ -922,7 +922,7 @@ impl FrameStepper {
                 StepperState::Seeking { frame: f, .. } => StructuredError::new(
                     ErrorCode::FrameTimeout,
                     format!("Timed out after {ms}ms while seeking frame {f}."),
-                    "Verify onSeekFrame resolves promptly and all Remotion delayRender handles call continueRender.",
+                    "Verify onSeekFrame resolves promptly and all pending async render handles complete.",
                     true,
                 )
                 .with_failed_frame(Some(f)),

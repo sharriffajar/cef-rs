@@ -4,7 +4,7 @@
 
 # cef-rs-renderer
 
-Deterministic, AI-first headless video renderer for Three.js, WebGL2, and Remotion scenes built in Rust on top of Chromium Embedded Framework (CEF) Off-Screen Rendering (OSR).
+Deterministic, AI-first headless video renderer for HTML, CSS, SVG, Canvas, and WebGL2 scenes built in Rust on top of Chromium Embedded Framework (CEF) Off-Screen Rendering (OSR).
 
 ## Showreel: *Dari Kode Jadi Gerak*
 
@@ -60,7 +60,7 @@ Poster frame 345 (`Frame presisi. Gerak hidup.`) was rendered via `render-frame`
 
 ## Scope
 
-- **CPU default (ANGLE SwiftShader):** deterministic headless rendering on Linux `x86_64`, Linux `ARM64`, Windows `x86_64`, and macOS Apple Silicon (`arm64`). Supports vanilla Three.js / WebGL2 scenes via `window.__RENDER_BRIDGE__` and Remotion compositions via `js-bridge/remotion-adapter.js` (`delayRender`/`continueRender` handle draining).
+- **CPU default (ANGLE SwiftShader):** deterministic headless rendering on Linux `x86_64`, Linux `ARM64`, Windows `x86_64`, and macOS Apple Silicon (`arm64`). Supports any HTML/CSS/SVG/Canvas/WebGL2 scene via the framework-agnostic `window.__RENDER_BRIDGE__` contract (optional framework adapters live under `js-bridge/`).
 - **GPU-ready architecture:** Hardware WebGL backends (`gpu-vulkan`, `gpu-egl`, `gpu-d3d11`, `gpu-metal`) with multi-vendor hardware H.264 auto-probe and safe `libx264` fallback in `ffmpeg_pipe`.
 
 ## v0.3.0 Highlights
@@ -435,7 +435,7 @@ Native Windows x86_64 and macOS Apple Silicon are supported in `v0.3.0` with pla
 ## Testing & Robustness
 
 - **E2E smoke test:** `scripts/ci-smoke.sh <renderer-bin> <cef-dir> <scene-dir>` checks repeated preview hashes, decodes two multi-worker MP4 renders, asserts the decoded frame count, and verifies non-blank pixels. CI runs it for every push.
-- **Hosted robustness suite:** heavy build and robustness testing is intended for hosted notebooks rather than small VPS disks. Open `notebooks/robustness_colab.ipynb` in Colab or Kaggle; it installs dependencies, downloads CEF, builds release binaries, and runs `scripts/robustness-suite.py` (preview determinism, multi-worker MP4 matrices, 1080p, Remotion fixture, audio mux, SSRF/loopback/JS/timeout failures, and MCP cancellation cleanup). Reports are written as `robustness-report.json` and `robustness-report.md` under the notebook work directory.
+- **Hosted robustness suite:** heavy build and robustness testing is intended for hosted notebooks rather than small VPS disks. Open `notebooks/robustness_colab.ipynb` in Colab or Kaggle; it installs dependencies, downloads CEF, builds release binaries, and runs `scripts/robustness-suite.py` (preview determinism, multi-worker MP4 matrices, 1080p, async-handle fixture, audio mux, SSRF/loopback/JS/timeout failures, and MCP cancellation cleanup). Reports are written as `robustness-report.json` and `robustness-report.md` under the notebook work directory.
 
 ## Security & Deployment Notes
 
