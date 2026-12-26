@@ -354,12 +354,11 @@ pub mod shm {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     mod tests {
         use super::*;
         use std::ffi::CString;
 
-        #[cfg(target_os = "linux")]
         #[test]
         fn worker_shm_fstat_rejects_undersized_memfd_and_writes_valid_slots() {
             let _fd_guard = crate::platform::FD_TEST_LOCK

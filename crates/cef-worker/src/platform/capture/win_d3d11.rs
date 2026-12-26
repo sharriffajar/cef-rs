@@ -158,7 +158,9 @@ pub struct WinD3D11CaptureBackend {
     pub width: u32,
     pub height: u32,
     pub pixel_format: PixelFormat,
+    #[allow(dead_code)]
     pub transparent: bool,
+    #[allow(dead_code)]
     pub stale_discards: Arc<Mutex<u64>>,
     adapter_luid: Option<(i32, u32)>,
     active: Option<ActivePaint>,
@@ -742,6 +744,7 @@ impl WinD3D11CaptureBackend {
         Ok(pending)
     }
 
+    #[allow(dead_code)]
     pub fn signal_token(&self, slot: usize) -> Option<u32> {
         wait_fence(&self.gpu, slot, Duration::from_secs(2))?;
         let gpu = self.gpu.lock().unwrap();
