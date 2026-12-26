@@ -39,7 +39,7 @@ Concise status snapshot superseding the pre-`v0.3.0` `06ee857` integration repor
   - Replaced Windows PowerShell GPU probe with native DXGI (`IDXGIFactory1::EnumAdapters1`) in `cef-rs-encoder`.
   - Multi-GPU adapter alignment: Windows D3D11 adapter LUID -> `--use-adapter-luid`, Linux Vulkan `VK_EXT_physical_device_drm` render node -> `--render-node-override`, plus optional `CEF_RS_GPU_ADAPTER` / `CEF_RS_DRM_NODE` / `CEF_RS_VK_VALIDATION` / `CEF_RS_D3D11_DEBUG`.
   - Bounded 5 s subprocess timeouts with kill+reap in `doctor` (`I-43`).
-  - Expanded `.github/workflows/ci.yml` to run `cef-rs-worker` clippy and E2E smoke tests across Linux x86_64, Linux ARM64, macOS ARM64, and Windows x86_64 (`scripts/ci-smoke.ps1`), plus an on-demand self-hosted `gpu-smoke` workflow job.
+  - Expanded `.github/workflows/ci.yml` to run `cef-rs-worker` clippy and E2E smoke tests across Linux x86_64, Linux ARM64, and Windows x86_64 (`scripts/ci-smoke.ps1`), plus an on-demand self-hosted `gpu-smoke` workflow job.
 
 ## 4. Residual Platform Verification Boundaries
 
