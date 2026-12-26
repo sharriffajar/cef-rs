@@ -77,7 +77,7 @@ pub fn linux_dri_render_nodes_present() -> bool {
 /// redundant worker probe/restart cycle.
 pub fn resolve_effective_capture(
     backend: RenderBackend,
-    mut capture: CaptureConfig,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))] mut capture: CaptureConfig,
 ) -> CaptureConfig {
     #[cfg(target_os = "linux")]
     if backend.is_gpu()
@@ -328,7 +328,6 @@ pub fn cpu_worker_extra_env(_multi_process: bool) -> Vec<(String, String)> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = multi_process;
         Vec::new()
     }
 }
