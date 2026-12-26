@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.0)"
+        description: "Release tag (e.g. v0.3.1)"
         required: true
-        default: "v0.3.0"
+        default: "v0.3.1"
 
 permissions:
   contents: write
@@ -163,15 +163,14 @@ jobs:
             - `cef-rs-windows-x86_64.zip`
             - `SHA256SUMS.txt`
 
-            ### v0.3.0 Highlights
+            ### v0.3.1 Highlights
 
-            - **Stable release:** `v0.3.0` promotes the `v0.3.0-rc.*` line to the latest stable release, with prebuilt archives for Linux x86_64, Linux ARM64, and Windows x86_64.
-            - **Transparent alpha output (`--transparent`):** WebM VP9 (`yuva420p`), ProRes 4444 (`yuva444p10le`), FFV1 (`bgra`), raw RGBA (`raw-rgba`), and PNG sequences, with a branchless straight-alpha un-premultiply LUT (`--alpha-mode straight`, default) and fail-fast rejection of `.mp4`/`.m4v`/H.264 output.
-            - **GPU accelerated capture & lockstep stepping (`--capture-mode auto|gpu|cpu`, `--begin-frame-mode auto|external|raf`):** Windows D3D11 (`OpenSharedResource1` + `ID3D11VideoProcessor` NV12), Linux Vulkan DMA-BUF (`dup(fd)` + SPIR-V NV12), and macOS IOSurface + Metal NV12 backends with `SendExternalBeginFrame` stepping.
-            - **Auto-capture resilience:** a 5 s `FirstFrameGuard` automatically falls back to `CpuOnPaint` when accelerated capture produces no first frame, and a zero-delay AMD + CEF 156–159 guard (`CEF #4354`) selects `CpuOnPaint` immediately on AMD/Radeon GPUs while CEF >= 160 and non-AMD GPUs keep `OnAcceleratedPaint`; explicit `--capture-mode gpu` remains strict.
-            - **Windows OSR reliability:** even `H+2` CEF sentinel viewport with the 4×1 opaque sentinel at row `H`, audited D3D11 GPU flags (`windowless_frame_rate = 60`, no conflicting GPU/compositing flags), and verbose capability diagnostics.
+            - **Multi-process chunked CPU rendering:** work-stealing multi-process render topology, AVX2 BT.709 YUV420p conversion, and fast H.264 encoder tuning.
+            - **Multi-process chunked GPU rendering:** packs up to 4 tabs per GPU process (capped at 4 processes to stay within NVENC session limits and VRAM) with 1 persistent HW encoder per process and closed 60-frame GOPs.
+            - **Headless NVIDIA auto-detection:** resolves `CaptureMode::Auto` to CPU capture upfront when `/dev/dri` render nodes are absent, and updates `doctor` to recommend `gpu-egl` on headless NVIDIA containers.
+            - **Backend-aware worker defaults:** omitting `--workers` now uses `default_workers_for_backend(backend)` consistently across CLI and MCP.
 
-            Installation steps and CLI examples are documented for stable `v0.3.0` in `README.md` (the Showreel MP4 remains linked to its existing `v0.2.1` asset).
+            Prebuilt archives for Linux x86_64, Linux ARM64, and Windows x86_64.
 
             ### Quick Start render (`test-scene.html`)
 
